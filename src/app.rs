@@ -9,9 +9,9 @@ use crate::fs_ops::{
 };
 use crate::preview::{load_preview, load_tail_preview, PreviewContent};
 use crate::remote::{
-    discover_ssh_config_hosts, is_mounted, list_vpns, mount_point_for, mount_remote,
-    rsync_transfer, toggle_vpn, unmount_remote, CustomVpn, RemoteProfile, RemoteProtocol,
-    VpnEntry,
+    connect_custom_vpn, disconnect_vpn, discover_ssh_config_hosts, is_mounted, list_vpns,
+    mount_point_for, mount_remote, rsync_transfer, toggle_vpn, unmount_remote, CustomVpn,
+    RemoteProfile, RemoteProtocol, VpnEntry,
 };
 use crate::search::{recursive_search, SearchHit};
 use crate::smart_clean::{scan_smart_clean, CleanCandidate};
@@ -193,6 +193,7 @@ pub struct AgyFilesApp {
     vpn_list_rx: Option<Receiver<Vec<VpnEntry>>>,
     add_remote_modal: Option<RemoteProfile>,
     add_vpn_modal: Option<CustomVpn>,
+    vpn_connect_modal: Option<(VpnEntry, String, String, String, bool)>,
     mount_rx: Option<Receiver<Result<PathBuf, String>>>,
     transfer_rx: Option<Receiver<Result<String, String>>>,
     transfer_in_progress: bool,
@@ -315,6 +316,7 @@ impl AgyFilesApp {
             vpn_list_rx: None,
             add_remote_modal: None,
             add_vpn_modal: None,
+            vpn_connect_modal: None,
             mount_rx: None,
             transfer_rx: None,
             transfer_in_progress: false,
@@ -541,6 +543,7 @@ impl AgyFilesApp {
             || self.rename_modal.is_some()
             || self.add_remote_modal.is_some()
             || self.add_vpn_modal.is_some()
+            || self.vpn_connect_modal.is_some()
             || self.perms_modal.is_some()
     }
 
@@ -1577,27 +1580,85 @@ impl AgyFilesApp {
                 } else {
                     let vpns = self.vpns.clone();
                     for v in vpns {
-                        let icon = if v.active { "🔒" } else { "🔓" };
-                        let lbl = format!("{} {}", icon, v.name);
-                        if ui
-                            .selectable_label(v.active, lbl)
-                            .on_hover_text(format!("Click to {} ({})", if v.active { "disconnect" } else { "connect" }, v.kind))
-                            .clicked()
-                        {
-                            self.status_msg = format!(
-                                "{} VPN '{}'...",
-                                if v.active { "Disconnecting" } else { "Connecting" },
-                                v.name
-                            );
-                            let (tx, rx) = mpsc::channel();
-                            self.vpn_rx = Some(rx);
-                            let term = self.config.terminal_cmd.clone();
-                            let ctx_clone = ctx.clone();
-                            thread::spawn(move || {
-                                let _ = tx.send(toggle_vpn(&v, &term));
-                                ctx_clone.request_repaint();
-                            });
-                        }
+                        let v_disc = v.clone();
+                        ui.horizontal(|ui| {
+                            let icon = if v.active { "🔒" } else { "🔓" };
+                            let lbl = format!("{} {}", icon, v.name);
+                            if ui
+                                .selectable_label(v.active, lbl)
+                                .on_hover_text(if v.active {
+                                    "Connected — click ⏏ to disconnect"
+                                } else if v.kind == "custom" {
+                                    "Click to enter credentials & connect"
+                                } else {
+                                    "Click to connect"
+                                })
+                                .clicked()
+                            {
+                                if v.active {
+                                    self.status_msg = format!("Disconnecting VPN '{}'...", v.name);
+                                    let (tx, rx) = mpsc::channel();
+                                    self.vpn_rx = Some(rx);
+                                    let ctx_clone = ctx.clone();
+                                    thread::spawn(move || {
+                                        let _ = tx.send(disconnect_vpn(&v));
+                                        ctx_clone.request_repaint();
+                                    });
+                                } else if v.kind == "custom" {
+                                    let user = v.username.clone();
+                                    self.vpn_connect_modal =
+                                        Some((v, user, String::new(), String::new(), true));
+                                } else {
+                                    self.status_msg = format!("Connecting VPN '{}'...", v.name);
+                                    let (tx, rx) = mpsc::channel();
+                                    self.vpn_rx = Some(rx);
+                                    let ctx_clone = ctx.clone();
+                                    thread::spawn(move || {
+                                        let _ = tx.send(toggle_vpn(&v));
+                                        ctx_clone.request_repaint();
+                                    });
+                                }
+                            }
+                            if v_disc.active && ui.small_button("⏏").on_hover_text("Disconnect VPN").clicked() {
+                                self.status_msg = format!("Disconnecting VPN '{}'...", v_disc.name);
+                                let (tx, rx) = mpsc::channel();
+                                self.vpn_rx = Some(rx);
+                                let ctx_clone = ctx.clone();
+                                thread::spawn(move || {
+                                    let _ = tx.send(disconnect_vpn(&v_disc));
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                        });
+                    }
+                }
+
+                let any_active_vpn = self.vpns.iter().any(|v| v.active);
+                if !self.mounted_remotes.is_empty() || any_active_vpn {
+                    ui.add_space(4.0);
+                    if ui
+                        .small_button("⏏ Disconnect All")
+                        .on_hover_text("Unmount all SSH/FTP remotes & disconnect all active VPNs")
+                        .clicked()
+                    {
+                        let mounts: Vec<PathBuf> = self.mounted_remotes.iter().cloned().collect();
+                        let active_vpns: Vec<VpnEntry> =
+                            self.vpns.iter().filter(|v| v.active).cloned().collect();
+                        self.status_msg = "Disconnecting all services...".into();
+                        let (tx, rx) = mpsc::channel();
+                        self.vpn_rx = Some(rx);
+                        let ctx_clone = ctx.clone();
+                        thread::spawn(move || {
+                            for mp in &mounts {
+                                let _ = unmount_remote(mp);
+                            }
+                            for v in &active_vpns {
+                                let _ = disconnect_vpn(v);
+                            }
+                            let _ = tx.send(Ok("Disconnected all remotes & VPNs".into()));
+                            ctx_clone.request_repaint();
+                        });
+                        self.mounted_remotes.clear();
                     }
                 }
 
@@ -3078,24 +3139,33 @@ impl AgyFilesApp {
                             ui.label("Name:");
                             ui.text_edit_singleline(&mut cv.name);
                             ui.end_row();
-                            ui.label("Connect Script / Cmd:");
-                            ui.text_edit_singleline(&mut cv.connect_cmd);
+                            ui.label("Server (openconnect):");
+                            ui.text_edit_singleline(&mut cv.server)
+                                .on_hover_text("e.g. vpnpa.unal.edu.co");
+                            ui.end_row();
+                            ui.label("Protocol:");
+                            ui.text_edit_singleline(&mut cv.protocol)
+                                .on_hover_text("gp, anyconnect, fortinet, pulse, nc, f5");
+                            ui.end_row();
+                            ui.label("Username (optional):");
+                            ui.text_edit_singleline(&mut cv.username);
                             ui.end_row();
                             ui.label("Process Match:");
                             ui.text_edit_singleline(&mut cv.process_match)
                                 .on_hover_text("Used by pgrep to detect if connected (e.g. openconnect)");
                             ui.end_row();
+                            ui.label("Fallback Script (optional):");
+                            ui.text_edit_singleline(&mut cv.connect_cmd);
+                            ui.end_row();
                         });
-                    ui.checkbox(
-                        &mut cv.interactive_terminal,
-                        "Run in terminal (for sudo / 2FA)",
-                    );
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             keep = false;
                         }
                         if ui.button("Save VPN").clicked() {
-                            if !cv.name.trim().is_empty() && !cv.connect_cmd.trim().is_empty() {
+                            if !cv.name.trim().is_empty()
+                                && (!cv.server.trim().is_empty() || !cv.connect_cmd.trim().is_empty())
+                            {
                                 self.config.custom_vpns.push(cv.clone());
                                 self.config.save();
                                 self.trigger_vpn_refresh(ctx);
@@ -3106,6 +3176,96 @@ impl AgyFilesApp {
                     });
                 });
             self.add_vpn_modal = if keep { Some(cv) } else { None };
+        }
+
+        if let Some((entry, mut user, mut vpn_pass, mut sudo_pass, mut need_focus)) =
+            self.vpn_connect_modal.clone()
+        {
+            let mut keep = true;
+            egui::Window::new(format!("🔒 Connect — {}", entry.name))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    if !entry.server.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Server: {} ({})", entry.server, entry.protocol))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    egui::Grid::new("vpn_cred_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Username:");
+                            let u_resp = ui.text_edit_singleline(&mut user);
+                            if need_focus && user.trim().is_empty() {
+                                u_resp.request_focus();
+                                need_focus = false;
+                            }
+                            ui.end_row();
+                            ui.label("VPN Password:");
+                            let p_resp = ui.add(
+                                egui::TextEdit::singleline(&mut vpn_pass).password(true),
+                            );
+                            if need_focus {
+                                p_resp.request_focus();
+                                need_focus = false;
+                            }
+                            ui.end_row();
+                            ui.label("Sudo Password (opt):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut sudo_pass)
+                                    .password(true)
+                                    .hint_text("Leave blank for KDE prompt"),
+                            );
+                            ui.end_row();
+                        });
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() || esc {
+                            keep = false;
+                        }
+                        if ui.button("Connect").clicked() || enter {
+                            // Save username convenience (never save passwords)
+                            if let Some(cv) = self
+                                .config
+                                .custom_vpns
+                                .iter_mut()
+                                .find(|c| c.name == entry.name)
+                            {
+                                if cv.username != user {
+                                    cv.username = user.clone();
+                                    self.config.save();
+                                }
+                            }
+                            self.status_msg = format!("Connecting to {}...", entry.name);
+                            let (tx, rx) = mpsc::channel();
+                            self.vpn_rx = Some(rx);
+                            let e_clone = entry.clone();
+                            let u_clone = user.clone();
+                            let vp_clone = vpn_pass.clone();
+                            let sp_clone = sudo_pass.clone();
+                            let ctx_clone = ctx.clone();
+                            thread::spawn(move || {
+                                let _ = tx.send(connect_custom_vpn(
+                                    &e_clone,
+                                    &u_clone,
+                                    &vp_clone,
+                                    &sp_clone,
+                                ));
+                                ctx_clone.request_repaint();
+                            });
+                            keep = false;
+                        }
+                    });
+                });
+            self.vpn_connect_modal = if keep {
+                Some((entry, user, vpn_pass, sudo_pass, need_focus))
+            } else {
+                None
+            };
         }
 
         if let Some((path, mut mode, mut octal_buf, mut recursive)) = self.perms_modal.clone() {

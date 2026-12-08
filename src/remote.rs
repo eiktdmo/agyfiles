@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteProtocol {
@@ -37,18 +38,22 @@ impl Default for RemoteProfile {
 #[serde(default)]
 pub struct CustomVpn {
     pub name: String,
+    pub server: String,
+    pub protocol: String,
+    pub username: String,
     pub connect_cmd: String,
     pub process_match: String,
-    pub interactive_terminal: bool,
 }
 
 impl Default for CustomVpn {
     fn default() -> Self {
         Self {
             name: String::new(),
+            server: String::new(),
+            protocol: "gp".into(),
+            username: String::new(),
             connect_cmd: String::new(),
             process_match: "openconnect".into(),
-            interactive_terminal: true,
         }
     }
 }
@@ -58,19 +63,27 @@ pub struct VpnEntry {
     pub name: String,
     pub kind: String,
     pub active: bool,
+    pub server: String,
+    pub protocol: String,
+    pub username: String,
     pub connect_cmd: String,
     pub process_match: String,
-    pub interactive: bool,
 }
 
 pub fn list_vpns(custom_vpns: &[CustomVpn]) -> Vec<VpnEntry> {
     let mut vpns = Vec::new();
     for cv in custom_vpns {
-        if cv.name.trim().is_empty() || cv.connect_cmd.trim().is_empty() {
+        if cv.name.trim().is_empty()
+            || (cv.server.trim().is_empty() && cv.connect_cmd.trim().is_empty())
+        {
             continue;
         }
         let pattern = if cv.process_match.trim().is_empty() {
-            cv.connect_cmd.trim()
+            if !cv.server.trim().is_empty() {
+                "openconnect"
+            } else {
+                cv.connect_cmd.trim()
+            }
         } else {
             cv.process_match.trim()
         };
@@ -83,9 +96,11 @@ pub fn list_vpns(custom_vpns: &[CustomVpn]) -> Vec<VpnEntry> {
             name: cv.name.clone(),
             kind: "custom".into(),
             active,
+            server: cv.server.clone(),
+            protocol: cv.protocol.clone(),
+            username: cv.username.clone(),
             connect_cmd: cv.connect_cmd.clone(),
             process_match: pattern.to_string(),
-            interactive: cv.interactive_terminal,
         });
     }
 
@@ -113,9 +128,11 @@ pub fn list_vpns(custom_vpns: &[CustomVpn]) -> Vec<VpnEntry> {
                         name: name.to_string(),
                         kind: kind.to_string(),
                         active: active_set.contains(name),
+                        server: String::new(),
+                        protocol: String::new(),
+                        username: String::new(),
                         connect_cmd: String::new(),
                         process_match: String::new(),
-                        interactive: false,
                     });
                 }
             }
@@ -130,73 +147,183 @@ pub fn list_vpns(custom_vpns: &[CustomVpn]) -> Vec<VpnEntry> {
             name: "Tailscale".into(),
             kind: "tailscale".into(),
             active,
+            server: String::new(),
+            protocol: String::new(),
+            username: String::new(),
             connect_cmd: String::new(),
             process_match: String::new(),
-            interactive: false,
         });
     }
 
     vpns
 }
 
-pub fn toggle_vpn(entry: &VpnEntry, terminal_cmd: &str) -> Result<String, String> {
-    if entry.kind == "custom" {
-        if !entry.active {
-            if entry.interactive {
-                let shell_cmd = format!(
-                    "{}; echo ''; echo 'Press Enter to close...'; read _",
-                    entry.connect_cmd.trim()
-                );
-                Command::new(terminal_cmd.trim())
-                    .args(["-e", "sh", "-c", &shell_cmd])
-                    .spawn()
-                    .map_err(|e| format!("Failed to launch terminal '{}': {}", terminal_cmd, e))?;
-                return Ok(format!("Launched VPN '{}' in terminal", entry.name));
-            } else {
-                Command::new("bash")
-                    .args(["-c", entry.connect_cmd.trim()])
-                    .spawn()
-                    .map_err(|e| format!("Failed to run VPN command: {}", e))?;
-                return Ok(format!("Started VPN '{}'", entry.name));
-            }
+pub fn connect_custom_vpn(
+    entry: &VpnEntry,
+    username: &str,
+    vpn_pass: &str,
+    sudo_pass: &str,
+) -> Result<String, String> {
+    let server = entry.server.trim();
+    if !server.is_empty() {
+        let proto = if entry.protocol.trim().is_empty() {
+            "gp"
         } else {
-            let pat = entry.process_match.trim();
-            if entry.interactive {
-                let shell_cmd = format!(
-                    "sudo pkill -SIGINT -f '{}' && echo 'Disconnected {}' || echo 'Could not stop {}'; sleep 1",
-                    pat, entry.name, entry.name
-                );
-                Command::new(terminal_cmd.trim())
-                    .args(["-e", "sh", "-c", &shell_cmd])
-                    .spawn()
-                    .map_err(|e| format!("Failed to launch terminal '{}': {}", terminal_cmd, e))?;
-                return Ok(format!("Disconnecting VPN '{}'...", entry.name));
-            } else {
-                let _ = Command::new("pkill").args(["-SIGINT", "-f", pat]).status();
-                return Ok(format!("Disconnected VPN '{}'", entry.name));
-            }
+            entry.protocol.trim()
+        };
+        let mut cmd = if !sudo_pass.is_empty() {
+            let mut c = Command::new("sudo");
+            c.args(["-S", "openconnect"]);
+            c
+        } else {
+            let mut c = Command::new("pkexec");
+            c.arg("openconnect");
+            c
+        };
+        cmd.arg(format!("--protocol={}", proto))
+            .arg("--background")
+            .arg("--passwd-on-stdin");
+        if !username.trim().is_empty() {
+            cmd.arg(format!("--user={}", username.trim()));
         }
+        cmd.arg(server)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start openconnect: {}", e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = if !sudo_pass.is_empty() {
+                format!("{}\n{}\n", sudo_pass, vpn_pass)
+            } else {
+                format!("{}\n", vpn_pass)
+            };
+            let _ = stdin.write_all(payload.as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("VPN wait failed: {}", e))?;
+        if out.status.success() {
+            Ok(format!("Connected to {} ({})", entry.name, server))
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                format!("Failed to connect {}", entry.name)
+            } else {
+                format!("VPN error: {}", err)
+            })
+        }
+    } else {
+        let mut cmd = if !sudo_pass.is_empty() {
+            let mut c = Command::new("sudo");
+            c.args(["-S", "sh", "-c", entry.connect_cmd.trim()]);
+            c
+        } else {
+            let mut c = Command::new("bash");
+            c.args(["-c", entry.connect_cmd.trim()]);
+            c
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to run VPN script: {}", e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = if !sudo_pass.is_empty() {
+                format!("{}\n{}\n", sudo_pass, vpn_pass)
+            } else {
+                format!("{}\n", vpn_pass)
+            };
+            let _ = stdin.write_all(payload.as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("VPN script failed: {}", e))?;
+        if out.status.success() {
+            Ok(format!("Connected {}", entry.name))
+        } else {
+            Err(format!(
+                "VPN error: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+}
+
+pub fn disconnect_vpn(entry: &VpnEntry) -> Result<String, String> {
+    if entry.kind == "custom" {
+        let pat = entry.process_match.trim();
+        let ok_direct = Command::new("pkill")
+            .args(["-SIGINT", "-f", pat])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok_direct {
+            return Ok(format!("Disconnected VPN '{}'", entry.name));
+        }
+        let out = Command::new("pkexec")
+            .args(["pkill", "-SIGINT", "-f", pat])
+            .output()
+            .map_err(|e| format!("Failed to disconnect {}: {}", entry.name, e))?;
+        if out.status.success() {
+            return Ok(format!("Disconnected VPN '{}'", entry.name));
+        }
+        return Err(format!(
+            "Disconnect failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
 
     if entry.kind == "tailscale" {
-        let arg = if entry.active { "down" } else { "up" };
         let out = Command::new("tailscale")
-            .arg(arg)
+            .arg("down")
             .output()
             .map_err(|e| format!("tailscale failed: {}", e))?;
         if out.status.success() {
-            return Ok(format!("Tailscale {}", arg));
+            return Ok("Tailscale down".into());
         }
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
 
-    let action = if entry.active { "down" } else { "up" };
     let out = Command::new("nmcli")
-        .args(["connection", action, &entry.name])
+        .args(["connection", "down", &entry.name])
         .output()
         .map_err(|e| format!("nmcli failed: {}", e))?;
     if out.status.success() {
-        Ok(format!("VPN '{}' {}", entry.name, action))
+        Ok(format!("VPN '{}' disconnected", entry.name))
+    } else {
+        Err(format!(
+            "VPN error: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+pub fn toggle_vpn(entry: &VpnEntry) -> Result<String, String> {
+    if entry.active {
+        return disconnect_vpn(entry);
+    }
+
+    if entry.kind == "tailscale" {
+        let out = Command::new("tailscale")
+            .arg("up")
+            .output()
+            .map_err(|e| format!("tailscale failed: {}", e))?;
+        if out.status.success() {
+            return Ok("Tailscale up".into());
+        }
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
+    let out = Command::new("nmcli")
+        .args(["connection", "up", &entry.name])
+        .output()
+        .map_err(|e| format!("nmcli failed: {}", e))?;
+    if out.status.success() {
+        Ok(format!("VPN '{}' connected", entry.name))
     } else {
         Err(format!(
             "VPN error: {}",
