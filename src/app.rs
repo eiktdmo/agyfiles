@@ -10,7 +10,8 @@ use crate::fs_ops::{
 use crate::preview::{load_preview, load_tail_preview, PreviewContent};
 use crate::remote::{
     discover_ssh_config_hosts, is_mounted, list_vpns, mount_point_for, mount_remote,
-    rsync_transfer, toggle_vpn, unmount_remote, RemoteProfile, RemoteProtocol, VpnEntry,
+    rsync_transfer, toggle_vpn, unmount_remote, CustomVpn, RemoteProfile, RemoteProtocol,
+    VpnEntry,
 };
 use crate::search::{recursive_search, SearchHit};
 use crate::smart_clean::{scan_smart_clean, CleanCandidate};
@@ -191,6 +192,7 @@ pub struct AgyFilesApp {
     vpn_rx: Option<Receiver<Result<String, String>>>,
     vpn_list_rx: Option<Receiver<Vec<VpnEntry>>>,
     add_remote_modal: Option<RemoteProfile>,
+    add_vpn_modal: Option<CustomVpn>,
     mount_rx: Option<Receiver<Result<PathBuf, String>>>,
     transfer_rx: Option<Receiver<Result<String, String>>>,
     transfer_in_progress: bool,
@@ -251,9 +253,10 @@ impl AgyFilesApp {
         // Discover SSH hosts, VPNs, and mounts asynchronously so startup is instant
         let (st_tx, st_rx) = mpsc::channel();
         let saved_remotes = config.remote_profiles.clone();
+        let saved_vpns = config.custom_vpns.clone();
         thread::spawn(move || {
             let ssh = discover_ssh_config_hosts();
-            let vpns = list_vpns();
+            let vpns = list_vpns(&saved_vpns);
             let mut mounted = HashSet::new();
             for p in saved_remotes.iter().chain(ssh.iter()) {
                 let mp = mount_point_for(&p.name);
@@ -311,6 +314,7 @@ impl AgyFilesApp {
             vpn_rx: None,
             vpn_list_rx: None,
             add_remote_modal: None,
+            add_vpn_modal: None,
             mount_rx: None,
             transfer_rx: None,
             transfer_in_progress: false,
@@ -522,9 +526,10 @@ impl AgyFilesApp {
     fn trigger_vpn_refresh(&mut self, ctx: &egui::Context) {
         let (tx, rx) = mpsc::channel();
         self.vpn_list_rx = Some(rx);
+        let custom_vpns = self.config.custom_vpns.clone();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let _ = tx.send(list_vpns());
+            let _ = tx.send(list_vpns(&custom_vpns));
             ctx_clone.request_repaint();
         });
     }
@@ -535,6 +540,7 @@ impl AgyFilesApp {
             || self.new_folder_modal.is_some()
             || self.rename_modal.is_some()
             || self.add_remote_modal.is_some()
+            || self.add_vpn_modal.is_some()
             || self.perms_modal.is_some()
     }
 
@@ -1392,8 +1398,8 @@ impl AgyFilesApp {
                         }
 
                         if ui
-                            .button("🔍 Glint")
-                            .on_hover_text("Launch Glint in active folder (Ctrl+G)")
+                            .button("🔍 AgyDesk")
+                            .on_hover_text("Launch AgyDesk in active folder (Ctrl+G)")
                             .clicked()
                         {
                             let dir = self.active().current_dir.clone();
@@ -1561,10 +1567,13 @@ impl AgyFilesApp {
                         if ui.small_button("⟳").on_hover_text("Refresh VPNs").clicked() {
                             self.trigger_vpn_refresh(ctx);
                         }
+                        if ui.small_button("+ Add").on_hover_text("Add custom VPN script/command").clicked() {
+                            self.add_vpn_modal = Some(CustomVpn::default());
+                        }
                     });
                 });
                 if self.vpns.is_empty() {
-                    ui.label(RichText::new("No NM/Tailscale VPNs found").weak().small());
+                    ui.label(RichText::new("No VPNs configured").weak().small());
                 } else {
                     let vpns = self.vpns.clone();
                     for v in vpns {
@@ -1582,9 +1591,10 @@ impl AgyFilesApp {
                             );
                             let (tx, rx) = mpsc::channel();
                             self.vpn_rx = Some(rx);
+                            let term = self.config.terminal_cmd.clone();
                             let ctx_clone = ctx.clone();
                             thread::spawn(move || {
-                                let _ = tx.send(toggle_vpn(&v.name, &v.kind, v.active));
+                                let _ = tx.send(toggle_vpn(&v, &term));
                                 ctx_clone.request_repaint();
                             });
                         }
@@ -2513,7 +2523,7 @@ impl AgyFilesApp {
                                     }
                                     ui.close_menu();
                                 }
-                                if entry.is_dir && ui.button("Search in Glint").clicked() {
+                                if entry.is_dir && ui.button("Search in AgyDesk").clicked() {
                                     match launch_in_dir(&self.config.glint_cmd, &entry.path) {
                                         Ok(m) | Err(m) => self.status_msg = m,
                                     }
@@ -2699,7 +2709,7 @@ impl AgyFilesApp {
                             ("toggle_preview", "Toggle Preview", &mut hk.toggle_preview),
                             ("toggle_console", "Toggle Console", &mut hk.toggle_console),
                             ("open_editor", "Open in Editor", &mut hk.open_editor),
-                            ("open_glint", "Open in Glint", &mut hk.open_glint),
+                            ("open_glint", "Open in AgyDesk", &mut hk.open_glint),
                             ("trash_delete", "Trash Delete", &mut hk.trash_delete),
                             ("undo_delete", "Restore Last Deleted", &mut hk.undo_delete),
                             ("new_folder", "New Folder", &mut hk.new_folder),
@@ -2900,7 +2910,7 @@ impl AgyFilesApp {
                         if ui.button("Close").clicked() {
                             self.show_smart_clean = false;
                         }
-                        if ui.button("Find Duplicates in Glint").clicked() {
+                        if ui.button("Find Duplicates in AgyDesk").clicked() {
                             let dir = self.active().current_dir.clone();
                             match launch_in_dir(&self.config.glint_cmd, &dir) {
                                 Ok(m) | Err(m) => self.status_msg = m,
@@ -3053,6 +3063,49 @@ impl AgyFilesApp {
                     });
                 });
             self.add_remote_modal = if keep { Some(prof) } else { None };
+        }
+
+        if let Some(mut cv) = self.add_vpn_modal.clone() {
+            let mut keep = true;
+            egui::Window::new("🔒 Add Custom VPN")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    egui::Grid::new("add_vpn_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Name:");
+                            ui.text_edit_singleline(&mut cv.name);
+                            ui.end_row();
+                            ui.label("Connect Script / Cmd:");
+                            ui.text_edit_singleline(&mut cv.connect_cmd);
+                            ui.end_row();
+                            ui.label("Process Match:");
+                            ui.text_edit_singleline(&mut cv.process_match)
+                                .on_hover_text("Used by pgrep to detect if connected (e.g. openconnect)");
+                            ui.end_row();
+                        });
+                    ui.checkbox(
+                        &mut cv.interactive_terminal,
+                        "Run in terminal (for sudo / 2FA)",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                        if ui.button("Save VPN").clicked() {
+                            if !cv.name.trim().is_empty() && !cv.connect_cmd.trim().is_empty() {
+                                self.config.custom_vpns.push(cv.clone());
+                                self.config.save();
+                                self.trigger_vpn_refresh(ctx);
+                                self.status_msg = format!("Saved VPN '{}'", cv.name);
+                            }
+                            keep = false;
+                        }
+                    });
+                });
+            self.add_vpn_modal = if keep { Some(cv) } else { None };
         }
 
         if let Some((path, mut mode, mut octal_buf, mut recursive)) = self.perms_modal.clone() {

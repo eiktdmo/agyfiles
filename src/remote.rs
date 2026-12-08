@@ -33,15 +33,62 @@ impl Default for RemoteProfile {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomVpn {
+    pub name: String,
+    pub connect_cmd: String,
+    pub process_match: String,
+    pub interactive_terminal: bool,
+}
+
+impl Default for CustomVpn {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            connect_cmd: String::new(),
+            process_match: "openconnect".into(),
+            interactive_terminal: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VpnEntry {
     pub name: String,
     pub kind: String,
     pub active: bool,
+    pub connect_cmd: String,
+    pub process_match: String,
+    pub interactive: bool,
 }
 
-pub fn list_vpns() -> Vec<VpnEntry> {
+pub fn list_vpns(custom_vpns: &[CustomVpn]) -> Vec<VpnEntry> {
     let mut vpns = Vec::new();
+    for cv in custom_vpns {
+        if cv.name.trim().is_empty() || cv.connect_cmd.trim().is_empty() {
+            continue;
+        }
+        let pattern = if cv.process_match.trim().is_empty() {
+            cv.connect_cmd.trim()
+        } else {
+            cv.process_match.trim()
+        };
+        let active = Command::new("pgrep")
+            .args(["-f", pattern])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        vpns.push(VpnEntry {
+            name: cv.name.clone(),
+            kind: "custom".into(),
+            active,
+            connect_cmd: cv.connect_cmd.clone(),
+            process_match: pattern.to_string(),
+            interactive: cv.interactive_terminal,
+        });
+    }
+
     let active_set: std::collections::HashSet<String> = Command::new("nmcli")
         .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
         .output()
@@ -66,6 +113,9 @@ pub fn list_vpns() -> Vec<VpnEntry> {
                         name: name.to_string(),
                         kind: kind.to_string(),
                         active: active_set.contains(name),
+                        connect_cmd: String::new(),
+                        process_match: String::new(),
+                        interactive: false,
                     });
                 }
             }
@@ -80,15 +130,56 @@ pub fn list_vpns() -> Vec<VpnEntry> {
             name: "Tailscale".into(),
             kind: "tailscale".into(),
             active,
+            connect_cmd: String::new(),
+            process_match: String::new(),
+            interactive: false,
         });
     }
 
     vpns
 }
 
-pub fn toggle_vpn(name: &str, kind: &str, currently_active: bool) -> Result<String, String> {
-    if kind == "tailscale" {
-        let arg = if currently_active { "down" } else { "up" };
+pub fn toggle_vpn(entry: &VpnEntry, terminal_cmd: &str) -> Result<String, String> {
+    if entry.kind == "custom" {
+        if !entry.active {
+            if entry.interactive {
+                let shell_cmd = format!(
+                    "{}; echo ''; echo 'Press Enter to close...'; read _",
+                    entry.connect_cmd.trim()
+                );
+                Command::new(terminal_cmd.trim())
+                    .args(["-e", "sh", "-c", &shell_cmd])
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch terminal '{}': {}", terminal_cmd, e))?;
+                return Ok(format!("Launched VPN '{}' in terminal", entry.name));
+            } else {
+                Command::new("bash")
+                    .args(["-c", entry.connect_cmd.trim()])
+                    .spawn()
+                    .map_err(|e| format!("Failed to run VPN command: {}", e))?;
+                return Ok(format!("Started VPN '{}'", entry.name));
+            }
+        } else {
+            let pat = entry.process_match.trim();
+            if entry.interactive {
+                let shell_cmd = format!(
+                    "sudo pkill -SIGINT -f '{}' && echo 'Disconnected {}' || echo 'Could not stop {}'; sleep 1",
+                    pat, entry.name, entry.name
+                );
+                Command::new(terminal_cmd.trim())
+                    .args(["-e", "sh", "-c", &shell_cmd])
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch terminal '{}': {}", terminal_cmd, e))?;
+                return Ok(format!("Disconnecting VPN '{}'...", entry.name));
+            } else {
+                let _ = Command::new("pkill").args(["-SIGINT", "-f", pat]).status();
+                return Ok(format!("Disconnected VPN '{}'", entry.name));
+            }
+        }
+    }
+
+    if entry.kind == "tailscale" {
+        let arg = if entry.active { "down" } else { "up" };
         let out = Command::new("tailscale")
             .arg(arg)
             .output()
@@ -99,13 +190,13 @@ pub fn toggle_vpn(name: &str, kind: &str, currently_active: bool) -> Result<Stri
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
 
-    let action = if currently_active { "down" } else { "up" };
+    let action = if entry.active { "down" } else { "up" };
     let out = Command::new("nmcli")
-        .args(["connection", action, name])
+        .args(["connection", action, &entry.name])
         .output()
         .map_err(|e| format!("nmcli failed: {}", e))?;
     if out.status.success() {
-        Ok(format!("VPN '{}' {}", name, action))
+        Ok(format!("VPN '{}' {}", entry.name, action))
     } else {
         Err(format!(
             "VPN error: {}",

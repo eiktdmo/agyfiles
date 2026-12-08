@@ -1,4 +1,4 @@
-use crate::remote::RemoteProfile;
+use crate::remote::{CustomVpn, RemoteProfile};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -99,6 +99,7 @@ pub struct AppConfig {
     pub smart_clean_patterns: Vec<String>,
     pub bookmarks: Vec<PathBuf>,
     pub remote_profiles: Vec<RemoteProfile>,
+    pub custom_vpns: Vec<CustomVpn>,
     pub rsync_exclude_scratch: bool,
     pub hotkeys: Hotkeys,
 }
@@ -135,7 +136,7 @@ impl Default for AppConfig {
             respect_gitignore: true,
             editor_cmd: "agemacs".into(),
             mol_cmd: "agymol".into(),
-            glint_cmd: "glint".into(),
+            glint_cmd: "agydesk".into(),
             terminal_cmd: "konsole".into(),
             editor_extensions: vec![
                 "rs", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "hpp", "java", "go",
@@ -167,6 +168,7 @@ impl Default for AppConfig {
             .collect(),
             bookmarks,
             remote_profiles: Vec::new(),
+            custom_vpns: Vec::new(),
             rsync_exclude_scratch: true,
             hotkeys: Hotkeys::default(),
         }
