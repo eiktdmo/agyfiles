@@ -385,7 +385,7 @@ pub fn copy_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("Cannot create dir {}: {}", dst.display(), e))?;
     for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
         let p = entry.path();

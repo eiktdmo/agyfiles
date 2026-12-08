@@ -210,6 +210,8 @@ pub struct AgyFilesApp {
     mol_exts_buf: String,
     clean_pats_buf: String,
     recording_hotkey: Option<String>,
+    dragging_paths: Vec<PathBuf>,
+    drag_hover_target: Option<PathBuf>,
     recorded_chord: Vec<String>,
     pending_chord: Option<(String, Instant)>,
 
@@ -329,6 +331,8 @@ impl AgyFilesApp {
             mol_exts_buf,
             clean_pats_buf,
             recording_hotkey: None,
+            dragging_paths: Vec::new(),
+            drag_hover_target: None,
             recorded_chord: Vec::new(),
             pending_chord: None,
             status_msg: "Ready — Use ↑/↓ to select, ←/→ to navigate, F3 for Dual Pane, Ctrl+←/→ to resize Preview".into(),
@@ -1930,13 +1934,23 @@ impl AgyFilesApp {
                                         self.focus_preview_editor = true;
                                     }
                                 } else {
+                                    let (hotkey_save, hotkey_save_as, hotkey_rename) = ctx.input_mut(|i| {
+                                        let cmd = i.modifiers.ctrl || i.modifiers.command;
+                                        let save_as = cmd && i.modifiers.shift && i.consume_key(i.modifiers, egui::Key::S);
+                                        let save = cmd && !i.modifiers.shift && i.consume_key(i.modifiers, egui::Key::S);
+                                        let ren = i.consume_key(egui::Modifiers::NONE, egui::Key::F2);
+                                        (save, save_as, ren)
+                                    });
+
                                     if ui
                                         .small_button(
                                             RichText::new("💾 Save")
                                                 .color(Color32::from_rgb(61, 174, 233))
                                                 .strong(),
                                         )
+                                        .on_hover_text("Save (Ctrl+S)")
                                         .clicked()
+                                        || hotkey_save
                                     {
                                         match fs::write(&path, &self.inline_edit_buf) {
                                             Ok(_) => {
@@ -1951,6 +1965,56 @@ impl AgyFilesApp {
                                                 self.status_msg = format!("Save failed: {}", e);
                                             }
                                         }
+                                    }
+                                    if ui
+                                        .small_button("Save As...")
+                                        .on_hover_text("Save As (Ctrl+Shift+S)")
+                                        .clicked()
+                                        || hotkey_save_as
+                                    {
+                                        let start_path = path.display().to_string();
+                                        let picked = std::process::Command::new("kdialog")
+                                            .args(["--getsavefilename", &start_path])
+                                            .output()
+                                            .ok()
+                                            .filter(|o| o.status.success())
+                                            .or_else(|| {
+                                                std::process::Command::new("zenity")
+                                                    .args(["--file-selection", "--save", "--confirm-overwrite", "--filename", &start_path])
+                                                    .output()
+                                                    .ok()
+                                                    .filter(|o| o.status.success())
+                                            })
+                                            .and_then(|o| String::from_utf8(o.stdout).ok())
+                                            .map(|s| PathBuf::from(s.trim()))
+                                            .filter(|p| !p.as_os_str().is_empty());
+                                        if let Some(dest) = picked {
+                                            match fs::write(&dest, &self.inline_edit_buf) {
+                                                Ok(_) => {
+                                                    self.status_msg = format!("Saved as {}", dest.display());
+                                                    self.editing_inline = false;
+                                                    self.focus_area = FocusArea::Pane(self.active_pane);
+                                                    self.reload_all_panes();
+                                                    self.preview_path = None;
+                                                    self.request_preview(dest, ctx);
+                                                }
+                                                Err(e) => {
+                                                    self.status_msg = format!("Save As failed: {}", e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .small_button("Rename")
+                                        .on_hover_text("Rename file (F2)")
+                                        .clicked()
+                                        || hotkey_rename
+                                    {
+                                        let cur_name = path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_default();
+                                        self.rename_modal = Some((path.clone(), cur_name));
                                     }
                                     if ui.small_button("Cancel").clicked() {
                                         self.editing_inline = false;
@@ -2517,7 +2581,17 @@ impl AgyFilesApp {
                                     });
                                 });
 
-                            let resp = frame_resp.response.interact(egui::Sense::click());
+                            let resp = frame_resp.response.interact(egui::Sense::click_and_drag());
+                            if resp.drag_started() {
+                                if self.panes[pane_idx].selected.contains(&entry.path) {
+                                    self.dragging_paths = self.panes[pane_idx].selected.iter().cloned().collect();
+                                } else {
+                                    self.dragging_paths = vec![entry.path.clone()];
+                                }
+                            }
+                            if !self.dragging_paths.is_empty() && entry.is_dir && resp.hovered() {
+                                self.drag_hover_target = Some(entry.path.clone());
+                            }
                             if self.panes[pane_idx].scroll_to_cursor
                                 && self.panes[pane_idx].cursor_idx == Some(row_idx)
                             {
@@ -3433,7 +3507,99 @@ impl AgyFilesApp {
 
 impl eframe::App for AgyFilesApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drag_hover_target = None;
+
+        // External drag-and-drop into active pane
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let dest_dir = self.panes[self.active_pane].current_dir.clone();
+            let move_files = ctx.input(|i| i.modifiers.shift);
+            let mut ok_count = 0usize;
+            let mut err_count = 0usize;
+            for src in dropped {
+                if let Some(name) = src.file_name() {
+                    let dst = dest_dir.join(name);
+                    if dst != src && !dst.exists() {
+                        let res = if move_files {
+                            fs::rename(&src, &dst)
+                        } else if src.is_dir() {
+                            crate::fs_ops::copy_dir_recursive(&src, &dst).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+                        } else {
+                            fs::copy(&src, &dst).map(|_| ())
+                        };
+                        match res {
+                            Ok(_) => ok_count += 1,
+                            Err(_) => err_count += 1,
+                        }
+                    } else {
+                        err_count += 1;
+                    }
+                }
+            }
+            self.reload_all_panes();
+            let verb = if move_files { "Moved" } else { "Copied" };
+            self.status_msg = format!("{verb} {ok_count} dropped item(s) ({err_count} skipped/failed).");
+        }
+
         self.render_explorer_frame(ctx);
+
+        // Internal drag-and-drop
+        if !self.dragging_paths.is_empty() {
+            let copy_mode = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            if ctx.input(|i| i.pointer.any_released()) {
+                if let Some(dest_dir) = self.drag_hover_target.take() {
+                    let mut ok_count = 0usize;
+                    let mut err_count = 0usize;
+                    for src in self.dragging_paths.drain(..) {
+                        if let Some(name) = src.file_name() {
+                            let dst = dest_dir.join(name);
+                            if dst != src && !dst.exists() {
+                                let res = if copy_mode {
+                                    if src.is_dir() {
+                                        crate::fs_ops::copy_dir_recursive(&src, &dst).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+                                    } else {
+                                        fs::copy(&src, &dst).map(|_| ())
+                                    }
+                                } else {
+                                    fs::rename(&src, &dst)
+                                };
+                                match res {
+                                    Ok(_) => ok_count += 1,
+                                    Err(_) => err_count += 1,
+                                }
+                            } else {
+                                err_count += 1;
+                            }
+                        }
+                    }
+                    self.reload_all_panes();
+                    let verb = if copy_mode { "Copied" } else { "Moved" };
+                    self.status_msg = format!("{verb} {ok_count} item(s) to {} ({err_count} skipped).", dest_dir.display());
+                } else {
+                    self.dragging_paths.clear();
+                }
+            } else {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                let count = self.dragging_paths.len();
+                let verb = if copy_mode { "Copy" } else { "Move" };
+                if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                    egui::Area::new(egui::Id::new("drag_badge"))
+                        .fixed_pos(pos + egui::vec2(14.0, 14.0))
+                        .interactable(false)
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.label(format!("{verb} {count} item(s)"));
+                            });
+                        });
+                }
+            }
+        }
     }
 }
 
