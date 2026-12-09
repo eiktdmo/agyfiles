@@ -19,6 +19,7 @@ pub struct FileEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortBy {
     Name,
+    Perms,
     Size,
     Modified,
     Kind,
@@ -72,6 +73,51 @@ pub fn read_dir_entries(dir: &Path, show_hidden: bool) -> Result<Vec<FileEntry>,
     Ok(entries)
 }
 
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.chars().peekable();
+    let mut ib = b.chars().peekable();
+    loop {
+        match (ia.peek(), ib.peek()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(&ca), Some(&cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(&c) = ia.peek() {
+                    if c.is_ascii_digit() {
+                        na.push(c);
+                        ia.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut nb = String::new();
+                while let Some(&c) = ib.peek() {
+                    if c.is_ascii_digit() {
+                        nb.push(c);
+                        ib.next();
+                    } else {
+                        break;
+                    }
+                }
+                let va = na.trim_start_matches('0');
+                let vb = nb.trim_start_matches('0');
+                let ord = va.len().cmp(&vb.len()).then_with(|| va.cmp(vb));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), Some(_)) => {
+                let ca = ia.next().unwrap().to_lowercase().next().unwrap_or('\0');
+                let cb = ib.next().unwrap().to_lowercase().next().unwrap_or('\0');
+                if ca != cb {
+                    return ca.cmp(&cb);
+                }
+            }
+        }
+    }
+}
+
 pub fn sort_entries(entries: &mut [FileEntry], sort_by: SortBy, ascending: bool) {
     entries.sort_by(|a, b| {
         // Directories always first (Dolphin / KDE convention)
@@ -81,13 +127,22 @@ pub fn sort_entries(entries: &mut [FileEntry], sort_by: SortBy, ascending: bool)
             _ => {}
         }
         let ord = match sort_by {
-            SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortBy::Size => a.size.cmp(&b.size),
-            SortBy::Modified => a.modified.cmp(&b.modified),
+            SortBy::Name => natural_cmp(&a.name, &b.name),
+            SortBy::Perms => (a.mode & 0o777)
+                .cmp(&(b.mode & 0o777))
+                .then_with(|| natural_cmp(&a.name, &b.name)),
+            SortBy::Size => a
+                .size
+                .cmp(&b.size)
+                .then_with(|| natural_cmp(&a.name, &b.name)),
+            SortBy::Modified => a
+                .modified
+                .cmp(&b.modified)
+                .then_with(|| natural_cmp(&a.name, &b.name)),
             SortBy::Kind => a
                 .extension
                 .cmp(&b.extension)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                .then_with(|| natural_cmp(&a.name, &b.name)),
         };
         if ascending {
             ord
@@ -547,4 +602,126 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     (y, m as u32, d as u32)
+}
+
+pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return Err("Invalid file name".into());
+    }
+    let dest = parent.join(trimmed);
+    if dest.exists() {
+        return Err(format!("'{}' already exists", trimmed));
+    }
+    fs::File::create(&dest).map_err(|e| format!("Failed to create file: {}", e))?;
+    Ok(dest)
+}
+
+pub fn create_symlink(target: &Path, link_dir: &Path, link_name: &str) -> Result<PathBuf, String> {
+    let trimmed = link_name.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return Err("Invalid link name".into());
+    }
+    let dest = link_dir.join(trimmed);
+    std::os::unix::fs::symlink(target, &dest)
+        .map_err(|e| format!("Failed to create symlink: {}", e))?;
+    Ok(dest)
+}
+
+pub fn extract_archive(path: &Path) -> Result<String, String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path.to_string_lossy().to_lowercase();
+    let out = if name.ends_with(".zip") {
+        Command::new("unzip")
+            .arg("-o")
+            .arg(path)
+            .arg("-d")
+            .arg(parent)
+            .output()
+    } else if name.ends_with(".tar.gz")
+        || name.ends_with(".tgz")
+        || name.ends_with(".tar.xz")
+        || name.ends_with(".tar.bz2")
+        || name.ends_with(".tar")
+    {
+        Command::new("tar")
+            .arg("-xf")
+            .arg(path)
+            .arg("-C")
+            .arg(parent)
+            .output()
+    } else {
+        return Err("Unsupported archive format".into());
+    };
+    match out {
+        Ok(o) if o.status.success() => Ok(format!("Extracted {}", path.display())),
+        Ok(o) => Err(format!(
+            "Extract failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("Extract error: {}", e)),
+    }
+}
+
+pub fn compress_to_tar_gz(paths: &[PathBuf], dest_dir: &Path) -> Result<String, String> {
+    if paths.is_empty() {
+        return Err("No files selected".into());
+    }
+    let base = paths[0]
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "archive".into());
+    let archive = dest_dir.join(format!("{}.tar.gz", base));
+    let mut cmd = Command::new("tar");
+    cmd.arg("-czf").arg(&archive).arg("-C").arg(dest_dir);
+    for p in paths {
+        if let Some(n) = p.file_name() {
+            cmd.arg(n);
+        }
+    }
+    match cmd.output() {
+        Ok(o) if o.status.success() => Ok(format!("Created {}", archive.display())),
+        Ok(o) => Err(format!(
+            "Compress failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("Compress error: {}", e)),
+    }
+}
+
+pub fn free_disk_space(path: &Path) -> Option<String> {
+    let out = Command::new("df")
+        .args(["-B1", "--output=avail"])
+        .arg(path)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let bytes: u64 = text.lines().nth(1)?.trim().parse().ok()?;
+    Some(format_size(bytes))
+}
+
+pub fn dir_total_size(path: &Path) -> (u64, usize) {
+    if !path.is_dir() {
+        let sz = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        return (sz, 1);
+    }
+    let mut total = 0u64;
+    let mut count = 0usize;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    count += 1;
+                    if meta.is_dir() {
+                        stack.push(p);
+                    } else {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    (total, count)
 }

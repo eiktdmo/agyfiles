@@ -19,6 +19,8 @@ pub struct RemoteProfile {
     pub remote_path: String,
     pub port: String,
     pub vpn_name: String,
+    #[serde(default)]
+    pub password: String,
 }
 
 impl Default for RemoteProfile {
@@ -30,6 +32,7 @@ impl Default for RemoteProfile {
             remote_path: ".".into(),
             port: String::new(),
             vpn_name: String::new(),
+            password: String::new(),
         }
     }
 }
@@ -440,6 +443,7 @@ pub fn discover_ssh_config_hosts() -> Vec<RemoteProfile> {
                         remote_path: ".".into(),
                         port: String::new(),
                         vpn_name: String::new(),
+                        password: String::new(),
                     });
                 }
             }
@@ -448,7 +452,10 @@ pub fn discover_ssh_config_hosts() -> Vec<RemoteProfile> {
     hosts
 }
 
-pub fn mount_remote(profile: &RemoteProfile) -> Result<PathBuf, String> {
+pub fn mount_remote(
+    profile: &RemoteProfile,
+    password_override: Option<&str>,
+) -> Result<PathBuf, String> {
     ensure_vpn_connected(&profile.vpn_name)?;
     let mp = mount_point_for(&profile.name);
     fs::create_dir_all(&mp).map_err(|e| format!("Cannot create mount dir: {}", e))?;
@@ -456,19 +463,46 @@ pub fn mount_remote(profile: &RemoteProfile) -> Result<PathBuf, String> {
         return Ok(mp);
     }
 
+    let effective_pw = password_override
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if profile.password.is_empty() {
+                None
+            } else {
+                Some(profile.password.as_str())
+            }
+        });
+
     match profile.protocol {
         RemoteProtocol::Sshfs => {
             let mut cmd = Command::new("sshfs");
             let spec = format!("{}:{}", profile.host.trim(), profile.remote_path.trim());
-            cmd.arg(spec)
-                .arg(&mp)
-                .args(["-o", "reconnect,ServerAliveInterval=15,ConnectTimeout=10"]);
+            cmd.arg(spec).arg(&mp).args([
+                "-o",
+                "reconnect,ServerAliveInterval=15,ConnectTimeout=10,StrictHostKeyChecking=accept-new",
+            ]);
             if !profile.port.trim().is_empty() {
                 cmd.arg("-p").arg(profile.port.trim());
             }
-            let out = cmd
-                .output()
-                .map_err(|e| format!("sshfs not found or failed (install sshfs): {}", e))?;
+            let out = if let Some(pw) = effective_pw {
+                cmd.args(["-o", "password_stdin"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|e| format!("sshfs not found or failed (install sshfs): {}", e))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = writeln!(stdin, "{}", pw);
+                }
+                child
+                    .wait_with_output()
+                    .map_err(|e| format!("sshfs failed: {}", e))?
+            } else {
+                cmd.args(["-o", "BatchMode=yes"]);
+                cmd.output()
+                    .map_err(|e| format!("sshfs not found or failed (install sshfs): {}", e))?
+            };
             if out.status.success() {
                 Ok(mp)
             } else {

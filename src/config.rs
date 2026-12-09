@@ -17,6 +17,13 @@ pub enum DateFormat {
     Short,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewMode {
+    Details,
+    Icons,
+    Compact,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hotkeys {
@@ -46,6 +53,19 @@ pub struct Hotkeys {
     pub parent_dir: String,
     pub refresh: String,
     pub quit: String,
+    pub go_top: String,
+    pub go_bottom: String,
+    pub half_page_up: String,
+    pub half_page_down: String,
+    pub invert_selection: String,
+    pub unmark_all: String,
+    pub yank_files: String,
+    pub cut_files: String,
+    pub paste_files: String,
+    pub jump_search: String,
+    pub next_match: String,
+    pub prev_match: String,
+    pub shell_cmd: String,
 }
 
 impl Default for Hotkeys {
@@ -77,6 +97,19 @@ impl Default for Hotkeys {
             parent_dir: "Alt+Up".into(),
             refresh: "F5".into(),
             quit: "Ctrl+Q".into(),
+            go_top: "Home, G G".into(),
+            go_bottom: "End, Shift+G".into(),
+            half_page_up: "Ctrl+U".into(),
+            half_page_down: "Ctrl+D".into(),
+            invert_selection: "V".into(),
+            unmark_all: "U".into(),
+            yank_files: "Y Y".into(),
+            cut_files: "Shift+X".into(),
+            paste_files: "Shift+P".into(),
+            jump_search: "Slash".into(),
+            next_match: "N".into(),
+            prev_match: "Shift+N".into(),
+            shell_cmd: "Shift+4".into(),
         }
     }
 }
@@ -86,9 +119,20 @@ impl Default for Hotkeys {
 pub struct AppConfig {
     pub theme: ThemeMode,
     pub date_format: DateFormat,
+    pub view_mode: ViewMode,
+    pub show_file_icons: bool,
+    pub show_toolbar_view_modes: bool,
+    pub show_toolbar_split: bool,
+    pub show_toolbar_preview: bool,
+    pub show_toolbar_console: bool,
+    pub show_toolbar_hidden: bool,
     pub show_hidden: bool,
     pub show_preview: bool,
     pub show_console: bool,
+    pub show_col_perms: bool,
+    pub show_col_type: bool,
+    pub show_col_size: bool,
+    pub show_col_modified: bool,
     pub respect_gitignore: bool,
     pub editor_cmd: String,
     pub mol_cmd: String,
@@ -130,12 +174,23 @@ impl Default for AppConfig {
         Self {
             theme: ThemeMode::Dark,
             date_format: DateFormat::Relative,
+            view_mode: ViewMode::Details,
+            show_file_icons: true,
+            show_toolbar_view_modes: true,
+            show_toolbar_split: true,
+            show_toolbar_preview: true,
+            show_toolbar_console: true,
+            show_toolbar_hidden: true,
             show_hidden: false,
             show_preview: true,
             show_console: false,
+            show_col_perms: true,
+            show_col_type: true,
+            show_col_size: true,
+            show_col_modified: true,
             respect_gitignore: true,
             editor_cmd: "agemacs".into(),
-            mol_cmd: "agymol".into(),
+            mol_cmd: "agymolden".into(),
             glint_cmd: "agydesk".into(),
             terminal_cmd: "konsole".into(),
             editor_extensions: vec![

@@ -23,7 +23,24 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
-    let initial_dir = std::env::args().nth(1).map(PathBuf::from);
+    let mut initial_dir: Option<PathBuf> = None;
+    let mut last_dir_file: Option<PathBuf> = None;
+    let mut print_last_dir = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--print-last-dir" {
+            print_last_dir = true;
+        } else if let Some(p) = arg.strip_prefix("--last-dir-path=") {
+            last_dir_file = Some(PathBuf::from(p));
+        } else if arg == "--last-dir-path" {
+            if let Some(p) = args.next() {
+                last_dir_file = Some(PathBuf::from(p));
+            }
+        } else if initial_dir.is_none() {
+            initial_dir = Some(PathBuf::from(arg));
+        }
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1240.0, 780.0])
         .with_min_inner_size([800.0, 520.0])
@@ -41,7 +58,12 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "AgyFiles",
         options,
-        Box::new(move |_cc| Ok(Box::new(AgyFilesApp::new(initial_dir)))),
+        Box::new(move |_cc| {
+            let mut app = AgyFilesApp::new(initial_dir);
+            app.print_last_dir = print_last_dir;
+            app.last_dir_file = last_dir_file;
+            Ok(Box::new(app))
+        }),
     )
 }
 
