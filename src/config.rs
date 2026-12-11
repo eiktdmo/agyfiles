@@ -66,6 +66,10 @@ pub struct Hotkeys {
     pub next_match: String,
     pub prev_match: String,
     pub shell_cmd: String,
+    pub quick_jump: String,
+    pub dir_sizes: String,
+    pub visual_select: String,
+    pub compare_panes: String,
 }
 
 impl Default for Hotkeys {
@@ -110,6 +114,10 @@ impl Default for Hotkeys {
             next_match: "N".into(),
             prev_match: "Shift+N".into(),
             shell_cmd: "Shift+4".into(),
+            quick_jump: "Ctrl+J".into(),
+            dir_sizes: "Alt+Shift+S".into(),
+            visual_select: "Shift+V".into(),
+            compare_panes: "Alt+Shift+C".into(),
         }
     }
 }
@@ -145,6 +153,8 @@ pub struct AppConfig {
     pub remote_profiles: Vec<RemoteProfile>,
     pub custom_vpns: Vec<CustomVpn>,
     pub rsync_exclude_scratch: bool,
+    pub auto_watch_fs: bool,
+    pub recent_dirs: Vec<PathBuf>,
     pub hotkeys: Hotkeys,
 }
 
@@ -225,6 +235,8 @@ impl Default for AppConfig {
             remote_profiles: Vec::new(),
             custom_vpns: Vec::new(),
             rsync_exclude_scratch: true,
+            auto_watch_fs: true,
+            recent_dirs: Vec::new(),
             hotkeys: Hotkeys::default(),
         }
     }

@@ -1,14 +1,22 @@
+use crate::bulk_rename::{
+    build_rename_plan, execute_rename_plan, parse_editor_rename_file, prepare_editor_rename_file,
+    BulkRenameMode, RenamePlanItem,
+};
 use crate::config::{AppConfig, DateFormat, ThemeMode, ViewMode};
 use crate::console::EmbeddedConsole;
+use crate::dir_sync::{compare_entries, DirCompareResult, SyncDiff};
 use crate::fs_ops::{
-    analyze_delete, compress_to_tar_gz, copy_to_dir, create_empty_file, create_folder,
-    create_symlink, delete_paths, dir_total_size, extract_archive, format_modified, format_perms,
-    format_size, free_disk_space, launch_external_terminal, launch_in_dir, list_subdirs,
-    move_to_dir, open_in_adequate_program, open_in_command, read_dir_entries, rename_item,
-    resolve_program_label, restore_trashed_paths, set_permissions, sort_entries,
-    suggest_run_command, toggle_executable, DeleteWarning, FileEntry, SortBy,
+    analyze_delete, copy_to_dir, create_empty_file, create_folder, create_symlink, delete_paths,
+    dir_total_size, format_modified, format_perms, format_size, free_disk_space,
+    launch_external_terminal, launch_in_dir, list_subdirs, move_to_dir, open_in_adequate_program,
+    open_in_command, read_dir_entries, rename_item, resolve_program_label, restore_trashed_paths,
+    set_permissions, sort_entries, suggest_run_command, toggle_executable, DeleteWarning,
+    FileEntry, SortBy,
 };
+use crate::git_status::{query_git_dir, GitDirInfo};
+use crate::glob_select::select_matching;
 use crate::preview::{load_preview, load_tail_preview, PreviewContent};
+use crate::quick_jump::{merge_and_rank, query_zoxide_paths};
 use crate::remote::{
     connect_custom_vpn, disconnect_vpn, discover_ssh_config_hosts, is_mounted, list_vpns,
     mount_point_for, mount_remote, rsync_transfer, toggle_vpn, unmount_remote, CustomVpn,
@@ -16,11 +24,16 @@ use crate::remote::{
 };
 use crate::search::{recursive_search, SearchHit};
 use crate::smart_clean::{scan_smart_clean, CleanCandidate};
+use crate::syntax::{highlight_code, language_label};
+use crate::tasks::{TaskManager, TaskStatus};
+use crate::watcher::DirWatcher;
 use eframe::egui::{self, Color32, ColorImage, RichText, Stroke, TextureHandle, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +48,7 @@ enum FocusArea {
     Sidebar,
     Pane(usize),
     Preview,
+    Console,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +67,9 @@ struct PaneState {
     filter_query: String,
     recursive_mode: bool,
     recursive_hits: Vec<SearchHit>,
+    git_info: Option<GitDirInfo>,
+    dir_sizes: HashMap<PathBuf, u64>,
+    visual_anchor: Option<usize>,
 }
 
 impl PaneState {
@@ -72,6 +89,9 @@ impl PaneState {
             filter_query: String::new(),
             recursive_mode: false,
             recursive_hits: Vec::new(),
+            git_info: None,
+            dir_sizes: HashMap::new(),
+            visual_anchor: None,
         };
         let _ = p.reload(show_hidden);
         p
@@ -180,6 +200,28 @@ impl PaneState {
     }
 }
 
+struct BulkRenameModalState {
+    paths: Vec<PathBuf>,
+    tab: usize, // 0 = Find/Replace, 1 = Template, 2 = Editor
+    find: String,
+    replace: String,
+    use_regex: bool,
+    case_sensitive: bool,
+    template: String,
+    start: usize,
+    step: usize,
+    editor_file: Option<PathBuf>,
+    plan: Vec<RenamePlanItem>,
+    plan_error: Option<String>,
+}
+
+struct QuickJumpModalState {
+    query: String,
+    zoxide_paths: Vec<PathBuf>,
+    selected_idx: usize,
+    need_focus: bool,
+}
+
 pub struct AgyFilesApp {
     config: AppConfig,
     applied_theme: Option<ThemeMode>,
@@ -189,6 +231,7 @@ pub struct AgyFilesApp {
     dual_pane: bool,
     active_pane: usize,
     focus_area: FocusArea,
+    console_height: f32,
     sidebar_idx: usize,
     panes: [PaneState; 2],
 
@@ -277,6 +320,22 @@ pub struct AgyFilesApp {
     recorded_chord: Vec<String>,
     pending_chord: Option<(String, Instant)>,
 
+    // New power-user state
+    watcher: DirWatcher,
+    git_rx: Option<Receiver<(usize, PathBuf, Option<GitDirInfo>)>>,
+    dir_size_rx: Option<Receiver<(usize, PathBuf, PathBuf, u64)>>,
+    dir_size_cancel: Option<Arc<AtomicBool>>,
+    task_manager: TaskManager,
+    show_tasks_drawer: bool,
+    bulk_rename_modal: Option<BulkRenameModalState>,
+    quick_jump_modal: Option<QuickJumpModalState>,
+    glob_select_modal: Option<(bool, String, bool)>,
+    compare_mode: bool,
+    compare_result: Option<DirCompareResult>,
+    sync_confirm_modal: Option<(bool, Vec<PathBuf>, PathBuf)>,
+    preview_syntax_highlight: bool,
+    show_about_modal: bool,
+
     status_msg: String,
 }
 
@@ -315,6 +374,9 @@ impl AgyFilesApp {
             filter_query: String::new(),
             recursive_mode: false,
             recursive_hits: Vec::new(),
+            git_info: None,
+            dir_sizes: HashMap::new(),
+            visual_anchor: None,
         };
 
         // Discover SSH hosts, VPNs, and mounts asynchronously so startup is instant
@@ -341,6 +403,7 @@ impl AgyFilesApp {
             dual_pane: false,
             active_pane: 0,
             focus_area: FocusArea::Pane(0),
+            console_height: 210.0,
             sidebar_idx: 0,
             panes: [left, right],
             editing_path: false,
@@ -411,6 +474,20 @@ impl AgyFilesApp {
             drag_hover_target: None,
             recorded_chord: Vec::new(),
             pending_chord: None,
+            watcher: DirWatcher::new(),
+            git_rx: None,
+            dir_size_rx: None,
+            dir_size_cancel: None,
+            task_manager: TaskManager::new(),
+            show_tasks_drawer: false,
+            bulk_rename_modal: None,
+            quick_jump_modal: None,
+            glob_select_modal: None,
+            compare_mode: false,
+            compare_result: None,
+            sync_confirm_modal: None,
+            preview_syntax_highlight: true,
+            show_about_modal: false,
             status_msg: "Ready — Use ↑/↓ to select, ←/→ to navigate, F3 for Dual Pane, Ctrl+←/→ to resize Preview".into(),
         }
     }
@@ -436,18 +513,22 @@ impl AgyFilesApp {
         let mut visuals = match self.config.theme {
             ThemeMode::Dark => {
                 let mut v = egui::Visuals::dark();
-                // Refined KDE Breeze Dark
+                // Refined KDE Breeze Dark with crisp box borders & high-contrast text
                 v.panel_fill = Color32::from_rgb(24, 27, 30);
                 v.window_fill = Color32::from_rgb(32, 36, 40);
-                v.extreme_bg_color = Color32::from_rgb(18, 20, 23);
+                v.extreme_bg_color = Color32::from_rgb(15, 17, 20);
                 v.faint_bg_color = Color32::from_rgb(30, 34, 38);
                 v.selection.bg_fill = Color32::from_rgb(41, 128, 185);
                 v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(127, 219, 255));
                 v.hyperlink_color = Color32::from_rgb(61, 174, 233);
-                v.widgets.inactive.bg_fill = Color32::from_rgb(38, 43, 48);
-                v.widgets.inactive.weak_bg_fill = Color32::from_rgb(34, 38, 43);
-                v.widgets.hovered.bg_fill = Color32::from_rgb(48, 56, 65);
-                v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(61, 174, 233));
+                v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(65, 72, 82));
+                v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(225, 230, 236));
+                v.widgets.inactive.bg_fill = Color32::from_rgb(40, 45, 52);
+                v.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 40, 46);
+                v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(88, 97, 110));
+                v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(235, 238, 242));
+                v.widgets.hovered.bg_fill = Color32::from_rgb(52, 60, 70);
+                v.widgets.hovered.bg_stroke = Stroke::new(1.2, Color32::from_rgb(61, 174, 233));
                 v.widgets.active.bg_fill = Color32::from_rgb(41, 128, 185);
                 v
             }
@@ -482,14 +563,134 @@ impl AgyFilesApp {
     fn navigate_pane(&mut self, pane_idx: usize, dir: PathBuf) {
         let show_hidden = self.config.show_hidden;
         if self.panes[pane_idx].navigate_to(dir.clone(), show_hidden) {
+            self.panes[pane_idx].dir_sizes.clear();
+            self.panes[pane_idx].visual_anchor = None;
             if pane_idx == self.active_pane {
                 self.path_input = dir.display().to_string();
                 self.editing_path = false;
                 self.console.sync_dir(&dir);
             }
-            self.expanded_dirs.insert(dir);
+            self.expanded_dirs.insert(dir.clone());
             self.tree_cache.clear();
+            self.record_recent_dir(&dir);
+            self.sync_watcher();
+            self.trigger_git_status(pane_idx);
+            self.recompute_compare();
         }
+    }
+
+    fn record_recent_dir(&mut self, dir: &Path) {
+        if !dir.is_dir() {
+            return;
+        }
+        self.config.recent_dirs.retain(|d| d != dir);
+        self.config.recent_dirs.insert(0, dir.to_path_buf());
+        if self.config.recent_dirs.len() > 100 {
+            self.config.recent_dirs.truncate(100);
+        }
+    }
+
+    fn sync_watcher(&mut self) {
+        if !self.config.auto_watch_fs {
+            self.watcher.watch_dirs(&[]);
+            return;
+        }
+        let mut dirs = vec![self.panes[0].current_dir.clone()];
+        if self.dual_pane {
+            dirs.push(self.panes[1].current_dir.clone());
+        }
+        self.watcher.watch_dirs(&dirs);
+    }
+
+    fn trigger_git_status(&mut self, pane_idx: usize) {
+        let dir = self.panes[pane_idx].current_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        self.git_rx = Some(rx);
+        thread::spawn(move || {
+            let info = query_git_dir(&dir);
+            let _ = tx.send((pane_idx, dir, info));
+        });
+    }
+
+    fn trigger_dir_sizes(&mut self, pane_idx: usize, ctx: &egui::Context) {
+        if let Some(cancel) = self.dir_size_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dir_size_cancel = Some(cancel.clone());
+        let dir = self.panes[pane_idx].current_dir.clone();
+        let subdirs: Vec<PathBuf> = self.panes[pane_idx]
+            .entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.path.clone())
+            .collect();
+        if subdirs.is_empty() {
+            self.status_msg = "No subfolders to measure".into();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.dir_size_rx = Some(rx);
+        let ctx_clone = ctx.clone();
+        self.status_msg = format!("Measuring {} subfolder(s)...", subdirs.len());
+        thread::spawn(move || {
+            for sub in subdirs {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (sz, _) = dir_total_size(&sub);
+                let _ = tx.send((pane_idx, dir.clone(), sub, sz));
+                ctx_clone.request_repaint();
+            }
+        });
+    }
+
+    fn recompute_compare(&mut self) {
+        if self.compare_mode && self.dual_pane {
+            self.compare_result = Some(compare_entries(
+                &self.panes[0].entries,
+                &self.panes[1].entries,
+            ));
+        } else {
+            self.compare_result = None;
+        }
+    }
+
+    fn open_bulk_rename(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mode = BulkRenameMode::FindReplace {
+            find: String::new(),
+            replace: String::new(),
+            use_regex: false,
+            case_sensitive: true,
+        };
+        let plan = build_rename_plan(&paths, &mode).unwrap_or_default();
+        self.bulk_rename_modal = Some(BulkRenameModalState {
+            paths,
+            tab: 0,
+            find: String::new(),
+            replace: String::new(),
+            use_regex: false,
+            case_sensitive: true,
+            template: "item_###.{ext}".into(),
+            start: 1,
+            step: 1,
+            editor_file: None,
+            plan,
+            plan_error: None,
+        });
+    }
+
+    fn open_quick_jump(&mut self) {
+        let zoxide_paths = query_zoxide_paths();
+        self.quick_jump_modal = Some(QuickJumpModalState {
+            query: String::new(),
+            zoxide_paths,
+            selected_idx: 0,
+            need_focus: true,
+        });
     }
 
     fn refresh_mounted_remotes(&mut self) {
@@ -510,6 +711,11 @@ impl AgyFilesApp {
         }
         self.tree_cache.clear();
         self.refresh_mounted_remotes();
+        self.trigger_git_status(0);
+        if self.dual_pane {
+            self.trigger_git_status(1);
+        }
+        self.recompute_compare();
     }
 
     fn request_preview(&mut self, path: PathBuf, ctx: &egui::Context) {
@@ -627,6 +833,11 @@ impl AgyFilesApp {
             || self.ssh_auth_modal.is_some()
             || self.add_vpn_modal.is_some()
             || self.vpn_connect_modal.is_some()
+            || self.bulk_rename_modal.is_some()
+            || self.quick_jump_modal.is_some()
+            || self.glob_select_modal.is_some()
+            || self.sync_confirm_modal.is_some()
+            || self.show_about_modal
             || self.perms_modal.is_some()
     }
 
@@ -679,6 +890,42 @@ impl AgyFilesApp {
                 self.clean_candidates = items;
                 self.cleaning_scan = false;
                 self.clean_rx = None;
+            }
+        }
+        if let Some(rx) = &self.git_rx {
+            if let Ok((pane_idx, dir, info)) = rx.try_recv() {
+                if self.panes[pane_idx].current_dir == dir {
+                    self.panes[pane_idx].git_info = info;
+                }
+                self.git_rx = None;
+            }
+        }
+        if let Some(rx) = &self.dir_size_rx {
+            while let Ok((pane_idx, dir, sub, sz)) = rx.try_recv() {
+                if self.panes[pane_idx].current_dir == dir {
+                    self.panes[pane_idx].dir_sizes.insert(sub, sz);
+                }
+            }
+        }
+        if let Some(msg) = self.task_manager.poll() {
+            self.status_msg = msg;
+            self.reload_all_panes();
+        }
+        if self.config.auto_watch_fs {
+            let changed = self.watcher.poll_changed(Duration::from_millis(250));
+            if !changed.is_empty() {
+                let show_hidden = self.config.show_hidden;
+                let mut reloaded = false;
+                for idx in 0..=usize::from(self.dual_pane) {
+                    if changed.contains(&self.panes[idx].current_dir) {
+                        let _ = self.panes[idx].reload(show_hidden);
+                        self.trigger_git_status(idx);
+                        reloaded = true;
+                    }
+                }
+                if reloaded {
+                    self.recompute_compare();
+                }
             }
         }
         if let Some(rx) = &self.mount_rx {
@@ -770,6 +1017,9 @@ impl AgyFilesApp {
         if self.is_preview_editable() {
             order.push(FocusArea::Preview);
         }
+        if self.config.show_console {
+            order.push(FocusArea::Console);
+        }
         let cur_pos = order
             .iter()
             .position(|&a| a == self.focus_area)
@@ -784,10 +1034,12 @@ impl AgyFilesApp {
         match self.focus_area {
             FocusArea::Sidebar => {
                 self.editing_inline = false;
+                self.console.focused = false;
                 self.status_msg = "Focus: Places (↑/↓/j/k + Enter)".into();
             }
             FocusArea::Pane(idx) => {
                 self.editing_inline = false;
+                self.console.focused = false;
                 self.active_pane = idx;
                 let dir = self.panes[idx].current_dir.clone();
                 self.path_input = dir.display().to_string();
@@ -798,6 +1050,7 @@ impl AgyFilesApp {
                 );
             }
             FocusArea::Preview => {
+                self.console.focused = false;
                 if let PreviewContent::Text {
                     content,
                     truncated: false,
@@ -812,17 +1065,30 @@ impl AgyFilesApp {
                     self.status_msg = "Focus: Preview Quick Edit (Ctrl+Tab to leave)".into();
                 }
             }
+            FocusArea::Console => {
+                self.editing_inline = false;
+                self.console.focused = true;
+                self.focus_console_input = true;
+                self.status_msg = "Focus: Console (Alt+Tab or Esc to leave)".into();
+            }
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| {
+            (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Q)
+        }) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if self.view != ActiveView::Explorer || self.editing_path || self.any_modal_open() {
             return;
         }
 
-        // Handle Ctrl+Tab / Ctrl+Shift+Tab directly (regardless of COMMAND vs CTRL modifier flags)
+        // Handle Ctrl+Tab / Alt+Tab (and Shift variants) directly
         let (ctrl_tab, ctrl_shift_tab) = ctx.input_mut(|i| {
-            let pressed = i.key_pressed(egui::Key::Tab) && (i.modifiers.ctrl || i.modifiers.command);
+            let pressed = i.key_pressed(egui::Key::Tab)
+                && (i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt);
             if pressed {
                 let shift = i.modifiers.shift;
                 let _ = i.consume_key(i.modifiers, egui::Key::Tab);
@@ -852,6 +1118,24 @@ impl AgyFilesApp {
             return;
         }
 
+        if self.config.show_console {
+            let max_console_h = (ctx.screen_rect().height() * 0.45).max(160.0);
+            let (grow, shrink) = ctx.input_mut(|i| {
+                if i.modifiers.ctrl || i.modifiers.command {
+                    let up = i.consume_key(i.modifiers, egui::Key::ArrowUp);
+                    let down = i.consume_key(i.modifiers, egui::Key::ArrowDown);
+                    (up, down)
+                } else {
+                    (false, false)
+                }
+            });
+            if grow {
+                self.console_height = (self.console_height + 24.0).clamp(120.0, max_console_h);
+            } else if shrink {
+                self.console_height = (self.console_height - 24.0).clamp(120.0, max_console_h);
+            }
+        }
+
         if self.editing_inline {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.editing_inline = false;
@@ -862,6 +1146,123 @@ impl AgyFilesApp {
         // Skip arrow/letter shortcuts only when a TextEdit actually has focus
         if self.text_input_focused {
             return;
+        }
+
+        if let FocusArea::Pane(pane_idx) = self.focus_area {
+            if self.panes[pane_idx].visual_anchor.is_some()
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.panes[pane_idx].visual_anchor = None;
+                self.status_msg = "Visual selection off".into();
+                return;
+            }
+            let (glob_add, glob_rem) = ctx.input_mut(|i| {
+                if i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt {
+                    return (false, false);
+                }
+                let add = i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
+                    || (i.modifiers.shift && i.consume_key(egui::Modifiers::SHIFT, egui::Key::Equals));
+                let rem = !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Minus);
+                (add, rem)
+            });
+            if glob_add {
+                self.glob_select_modal = Some((true, "*.log".into(), true));
+                return;
+            }
+            if glob_rem {
+                self.glob_select_modal = Some((false, "*.tmp".into(), true));
+                return;
+            }
+        }
+
+        // Alt+Letter / Alt+Digit: Dolphin-style jump to next file starting with that character
+        if let FocusArea::Pane(pane_idx) = self.focus_area {
+            let alt_char = ctx.input(|i| {
+                if !i.modifiers.alt || i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command {
+                    return None;
+                }
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        ..
+                    } = ev
+                    {
+                        let ch = match key {
+                            egui::Key::A => Some('a'),
+                            egui::Key::B => Some('b'),
+                            egui::Key::C => Some('c'),
+                            egui::Key::D => Some('d'),
+                            egui::Key::E => Some('e'),
+                            egui::Key::F => Some('f'),
+                            egui::Key::G => Some('g'),
+                            egui::Key::H => Some('h'),
+                            egui::Key::I => Some('i'),
+                            egui::Key::J => Some('j'),
+                            egui::Key::K => Some('k'),
+                            egui::Key::L => Some('l'),
+                            egui::Key::M => Some('m'),
+                            egui::Key::N => Some('n'),
+                            egui::Key::O => Some('o'),
+                            egui::Key::P => Some('p'),
+                            egui::Key::Q => Some('q'),
+                            egui::Key::R => Some('r'),
+                            egui::Key::S => Some('s'),
+                            egui::Key::T => Some('t'),
+                            egui::Key::U => Some('u'),
+                            egui::Key::V => Some('v'),
+                            egui::Key::W => Some('w'),
+                            egui::Key::X => Some('x'),
+                            egui::Key::Y => Some('y'),
+                            egui::Key::Z => Some('z'),
+                            egui::Key::Num0 => Some('0'),
+                            egui::Key::Num1 => Some('1'),
+                            egui::Key::Num2 => Some('2'),
+                            egui::Key::Num3 => Some('3'),
+                            egui::Key::Num4 => Some('4'),
+                            egui::Key::Num5 => Some('5'),
+                            egui::Key::Num6 => Some('6'),
+                            egui::Key::Num7 => Some('7'),
+                            egui::Key::Num8 => Some('8'),
+                            egui::Key::Num9 => Some('9'),
+                            _ => None,
+                        };
+                        if ch.is_some() {
+                            return ch;
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(ch) = alt_char {
+                let pane = &mut self.panes[pane_idx];
+                let matches: Vec<usize> = pane
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_ascii_lowercase() == ch)
+                            .unwrap_or(false)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let cur = pane.cursor_idx.unwrap_or(0);
+                if let Some(&next_idx) = matches
+                    .iter()
+                    .find(|&&idx| idx > cur)
+                    .or_else(|| matches.first())
+                {
+                    pane.cursor_idx = Some(next_idx);
+                    pane.selected.clear();
+                    pane.selected.insert(pane.entries[next_idx].path.clone());
+                    pane.scroll_to_cursor = true;
+                    self.status_msg = format!("Jump: {}", pane.entries[next_idx].name);
+                }
+                return;
+            }
         }
 
         // Sidebar (Places) keyboard navigation when focused
@@ -974,6 +1375,10 @@ impl AgyFilesApp {
             hk.next_match.as_str(),
             hk.prev_match.as_str(),
             hk.shell_cmd.as_str(),
+            hk.quick_jump.as_str(),
+            hk.dir_sizes.as_str(),
+            hk.visual_select.as_str(),
+            hk.compare_panes.as_str(),
         ];
 
         let mut fired_chord = false;
@@ -1145,8 +1550,13 @@ impl AgyFilesApp {
                     let dir = self.active().current_dir.clone();
                     self.console.sync_dir(&dir);
                     self.focus_console_input = true;
+                    self.console.focused = true;
+                    self.focus_area = FocusArea::Console;
                 } else {
                     self.console.focused = false;
+                    if self.focus_area == FocusArea::Console {
+                        self.focus_area = FocusArea::Pane(self.active_pane);
+                    }
                 }
                 self.config.save();
                 fired_chord = true;
@@ -1192,12 +1602,43 @@ impl AgyFilesApp {
                 }
                 fired_chord = true;
             } else if match_action(&hk.rename) {
-                if let Some(p) = self.active().selected_primary() {
+                if self.active().selected.len() >= 2 {
+                    let paths: Vec<PathBuf> = self.active().selected.iter().cloned().collect();
+                    self.open_bulk_rename(paths);
+                } else if let Some(p) = self.active().selected_primary() {
                     let name = p
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default();
                     self.rename_modal = Some((p, name));
+                }
+                fired_chord = true;
+            } else if match_action(&hk.quick_jump) {
+                self.open_quick_jump();
+                fired_chord = true;
+            } else if match_action(&hk.dir_sizes) {
+                let idx = self.active_pane;
+                self.trigger_dir_sizes(idx, ctx);
+                fired_chord = true;
+            } else if match_action(&hk.visual_select) {
+                let idx = self.active_pane;
+                if self.panes[idx].visual_anchor.is_some() {
+                    self.panes[idx].visual_anchor = None;
+                    self.status_msg = "Visual selection off".into();
+                } else {
+                    self.panes[idx].visual_anchor = self.panes[idx].cursor_idx;
+                    self.status_msg = "-- VISUAL -- (move cursor to extend, Esc to exit)".into();
+                }
+                fired_chord = true;
+            } else if match_action(&hk.compare_panes) {
+                if self.dual_pane {
+                    self.compare_mode = !self.compare_mode;
+                    self.recompute_compare();
+                    self.status_msg = if self.compare_mode {
+                        "Pane Compare: ON".into()
+                    } else {
+                        "Pane Compare: OFF".into()
+                    };
                 }
                 fired_chord = true;
             } else if match_action(&hk.new_folder) {
@@ -1485,10 +1926,18 @@ impl AgyFilesApp {
                     let pane = self.active_mut();
                     pane.cursor_idx = Some(next);
                     pane.scroll_to_cursor = true;
-                    if !down_shift {
+                    if let Some(anchor) = pane.visual_anchor {
                         pane.selected.clear();
+                        let (lo, hi) = (anchor.min(next), anchor.max(next));
+                        for item in &list[lo..=hi] {
+                            pane.selected.insert(item.path.clone());
+                        }
+                    } else {
+                        if !down_shift {
+                            pane.selected.clear();
+                        }
+                        pane.selected.insert(p.clone());
                     }
-                    pane.selected.insert(p.clone());
                     nav_preview = Some(p);
                 }
             }
@@ -1538,10 +1987,18 @@ impl AgyFilesApp {
                     let pane = self.active_mut();
                     pane.cursor_idx = Some(prev);
                     pane.scroll_to_cursor = true;
-                    if !up_shift {
+                    if let Some(anchor) = pane.visual_anchor {
                         pane.selected.clear();
+                        let (lo, hi) = (anchor.min(prev), anchor.max(prev));
+                        for item in &list[lo..=hi] {
+                            pane.selected.insert(item.path.clone());
+                        }
+                    } else {
+                        if !up_shift {
+                            pane.selected.clear();
+                        }
+                        pane.selected.insert(p.clone());
                     }
-                    pane.selected.insert(p.clone());
                     nav_preview = Some(p);
                 }
             }
@@ -1872,11 +2329,45 @@ impl AgyFilesApp {
                         }
 
                         if ui
+                            .button("ℹ About")
+                            .on_hover_text("About AgyFiles")
+                            .clicked()
+                        {
+                            self.show_about_modal = true;
+                        }
+                        if ui
                             .button("🧹 Clean")
                             .on_hover_text("Smart Clean clutter & empty folders")
                             .clicked()
                         {
                             self.trigger_smart_clean(ctx);
+                        }
+
+                        if ui
+                            .button("⚡ Jump")
+                            .on_hover_text("Quick-Jump to recent / zoxide folder (Ctrl+J)")
+                            .clicked()
+                        {
+                            self.open_quick_jump();
+                        }
+
+                        if ui
+                            .button("📊 Sizes")
+                            .on_hover_text("Compute subfolder sizes (Alt+Shift+S)")
+                            .clicked()
+                        {
+                            let idx = self.active_pane;
+                            self.trigger_dir_sizes(idx, ctx);
+                        }
+
+                        if self.dual_pane
+                            && ui
+                                .selectable_label(self.compare_mode, "⇄ Compare")
+                                .on_hover_text("Compare Left & Right panes (Alt+Shift+C)")
+                                .clicked()
+                        {
+                            self.compare_mode = !self.compare_mode;
+                            self.recompute_compare();
                         }
 
                         if ui
@@ -1958,12 +2449,20 @@ impl AgyFilesApp {
                     } else {
                         RichText::new(format!("📁  {}", name))
                     };
-                    if ui.selectable_label(selected, text).clicked() {
-                        self.sidebar_idx = bm_idx;
-                        let idx = self.active_pane;
-                        self.focus_area = FocusArea::Pane(idx);
-                        self.navigate_pane(idx, bm);
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(selected, text).clicked() {
+                            self.sidebar_idx = bm_idx;
+                            let idx = self.active_pane;
+                            self.focus_area = FocusArea::Pane(idx);
+                            self.navigate_pane(idx, bm.clone());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕").on_hover_text("Unpin folder").clicked() {
+                                self.config.bookmarks.retain(|b| b != &bm);
+                                self.config.save();
+                            }
+                        });
+                    });
                 }
 
                 ui.add_space(6.0);
@@ -2041,6 +2540,28 @@ impl AgyFilesApp {
                                 }
                                 self.refresh_mounted_remotes();
                             }
+                            let is_saved = self
+                                .config
+                                .remote_profiles
+                                .iter()
+                                .any(|r| r.name == prof.name && r.host == prof.host);
+                            if is_saved {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("✕")
+                                            .on_hover_text("Remove saved connection")
+                                            .clicked()
+                                        {
+                                            self.config.remote_profiles.retain(|r| {
+                                                !(r.name == prof.name && r.host == prof.host)
+                                            });
+                                            self.config.save();
+                                        }
+                                    },
+                                );
+                            }
                         });
                     }
                 }
@@ -2107,6 +2628,8 @@ impl AgyFilesApp {
                                     });
                                 }
                             }
+                            let v_name = v_disc.name.clone();
+                            let is_custom_vpn = v_disc.kind == "custom";
                             if v_disc.active && ui.small_button("⏏").on_hover_text("Disconnect VPN").clicked() {
                                 self.status_msg = format!("Disconnecting VPN '{}'...", v_disc.name);
                                 let (tx, rx) = mpsc::channel();
@@ -2116,6 +2639,24 @@ impl AgyFilesApp {
                                     let _ = tx.send(disconnect_vpn(&v_disc));
                                     ctx_clone.request_repaint();
                                 });
+                            }
+                            if is_custom_vpn {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("✕")
+                                            .on_hover_text("Remove custom VPN")
+                                            .clicked()
+                                        {
+                                            self.config
+                                                .custom_vpns
+                                                .retain(|cv| cv.name != v_name);
+                                            self.config.save();
+                                            self.trigger_vpn_refresh(ctx);
+                                        }
+                                    },
+                                );
                             }
                         });
                     }
@@ -2364,7 +2905,17 @@ impl AgyFilesApp {
                     } => {
                         let prog = resolve_program_label(&path, &self.config);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(format_size(size)).weak().small());
+                            let line_cnt = content.lines().count();
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} lines · {}",
+                                    language_label(&path),
+                                    line_cnt,
+                                    format_size(size)
+                                ))
+                                .weak()
+                                .small(),
+                            );
                             if ui.small_button(format!("Open ({})", prog)).clicked() {
                                 match open_in_adequate_program(&path, &self.config) {
                                     Ok(m) | Err(m) => self.status_msg = m,
@@ -2382,6 +2933,13 @@ impl AgyFilesApp {
                                 {
                                     self.run_file_in_console(&path);
                                 }
+                            }
+                            if ui
+                                .selectable_label(self.preview_syntax_highlight, "🎨 Syntax")
+                                .on_hover_text("Toggle syntax highlighting")
+                                .clicked()
+                            {
+                                self.preview_syntax_highlight = !self.preview_syntax_highlight;
                             }
                             if ui
                                 .selectable_label(
@@ -2529,6 +3087,27 @@ impl AgyFilesApp {
                                     resp.request_focus();
                                     self.focus_preview_editor = false;
                                 }
+                            } else if self.preview_syntax_highlight {
+                                let dark = self.config.theme == ThemeMode::Dark;
+                                let bg = if dark {
+                                    Color32::from_rgb(30, 33, 39)
+                                } else {
+                                    Color32::from_rgb(250, 250, 252)
+                                };
+                                let border = if dark {
+                                    Color32::from_rgb(55, 60, 70)
+                                } else {
+                                    Color32::from_rgb(215, 220, 228)
+                                };
+                                let job = highlight_code(&path, &content, dark, font_size);
+                                egui::Frame::NONE
+                                    .fill(bg)
+                                    .stroke(Stroke::new(1.0, border))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.add(egui::Label::new(job).extend());
+                                    });
                             } else {
                                 ui.add(
                                     egui::Label::new(
@@ -2596,7 +3175,7 @@ impl AgyFilesApp {
         ctx.request_repaint_after(Duration::from_millis(60));
         let max_console_h = (ctx.screen_rect().height() * 0.45).max(160.0);
         egui::TopBottomPanel::bottom("console_panel")
-            .default_height(210.0)
+            .exact_height(self.console_height.clamp(120.0, max_console_h))
             .min_height(120.0)
             .max_height(max_console_h)
             .resizable(true)
@@ -2780,12 +3359,11 @@ impl AgyFilesApp {
                             }
                         }
                     });
-                    if ctx.input(|i| i.key_pressed(egui::Key::F4)) {
-                        self.config.show_console = false;
+                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                         self.console.focused = false;
-                        self.config.save();
-                    } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        self.console.focused = false;
+                        if self.focus_area == FocusArea::Console {
+                            self.focus_area = FocusArea::Pane(self.active_pane);
+                        }
                     } else if !to_send.is_empty() {
                         self.console.send_raw(&to_send);
                     }
@@ -2793,15 +3371,32 @@ impl AgyFilesApp {
             });
     }
 
+    fn pane_frame_colors(visuals: &egui::Visuals, is_active: bool) -> (Color32, Color32) {
+        let accent = Color32::from_rgb(61, 174, 233);
+        let base_bg = visuals.panel_fill;
+        if is_active {
+            let fill = if visuals.dark_mode {
+                base_bg.lerp_to_gamma(accent, 0.08)
+            } else {
+                base_bg.lerp_to_gamma(accent, 0.06)
+            };
+            (fill, accent)
+        } else {
+            let fill = if visuals.dark_mode {
+                base_bg.lerp_to_gamma(Color32::BLACK, 0.22)
+            } else {
+                base_bg.lerp_to_gamma(Color32::from_gray(200), 0.25)
+            };
+            (fill, visuals.widgets.noninteractive.bg_stroke.color)
+        }
+    }
+
     fn render_pane(&mut self, ui: &mut egui::Ui, pane_idx: usize, ctx: &egui::Context) {
         let is_active = self.focus_area == FocusArea::Pane(pane_idx);
-        let border_col = if is_active {
-            Color32::from_rgb(61, 174, 233)
-        } else {
-            ui.visuals().widgets.noninteractive.bg_stroke.color
-        };
+        let (fill_col, border_col) = Self::pane_frame_colors(ui.visuals(), is_active);
 
         let pane_frame = egui::Frame::group(ui.style())
+            .fill(fill_col)
             .stroke(Stroke::new(if is_active { 2.5 } else { 1.0 }, border_col))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(8))
@@ -2947,6 +3542,60 @@ impl AgyFilesApp {
                             pane.scroll_to_cursor = true;
                             pane.selected.clear();
                             pane.selected.insert(p);
+                        }
+                    }
+                    if let Some(ref gi) = self.panes[pane_idx].git_info {
+                        ui.label(
+                            RichText::new(format!("⎇ {}", gi.branch))
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(187, 134, 252)),
+                        );
+                    }
+                    if self.panes[pane_idx].visual_anchor.is_some() {
+                        ui.label(
+                            RichText::new("-- VISUAL --")
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(245, 176, 65)),
+                        );
+                    }
+                    if self.compare_mode && self.dual_pane && pane_idx == 0 {
+                        if let Some(ref cmp) = self.compare_result {
+                            let l2r: Vec<PathBuf> = cmp
+                                .only_left
+                                .iter()
+                                .chain(cmp.newer_left.iter())
+                                .cloned()
+                                .collect();
+                            let r2l: Vec<PathBuf> = cmp
+                                .only_right
+                                .iter()
+                                .chain(cmp.newer_right.iter())
+                                .cloned()
+                                .collect();
+                            if !l2r.is_empty()
+                                && ui
+                                    .small_button(format!("Sync L→R ({})", l2r.len()))
+                                    .clicked()
+                            {
+                                self.sync_confirm_modal = Some((
+                                    true,
+                                    l2r,
+                                    self.panes[1].current_dir.clone(),
+                                ));
+                            }
+                            if !r2l.is_empty()
+                                && ui
+                                    .small_button(format!("Sync R→L ({})", r2l.len()))
+                                    .clicked()
+                            {
+                                self.sync_confirm_modal = Some((
+                                    false,
+                                    r2l,
+                                    self.panes[0].current_dir.clone(),
+                                ));
+                            }
                         }
                     }
                     ui.menu_button(RichText::new("Cols ▾").small(), |ui| {
@@ -3169,11 +3818,14 @@ impl AgyFilesApp {
                                         "Name".into()
                                     };
                                     if ui
-                                        .selectable_label(
-                                            sb == SortBy::Name,
-                                            RichText::new(lbl).strong().small(),
+                                        .add_sized(
+                                            [ui.available_width(), 18.0],
+                                            egui::SelectableLabel::new(
+                                                sb == SortBy::Name,
+                                                RichText::new(lbl).strong().small(),
+                                            ),
                                         )
-                                        .clicked()
+                                        .double_clicked()
                                     {
                                         if sb == SortBy::Name {
                                             self.panes[pane_idx].sort_asc =
@@ -3204,11 +3856,14 @@ impl AgyFilesApp {
                                         } else {
                                             "Perms".into()
                                         };
-                                        let r = ui.selectable_label(
-                                            sb == SortBy::Perms,
-                                            RichText::new(lbl).strong().small(),
+                                        let r = ui.add_sized(
+                                            [ui.available_width(), 18.0],
+                                            egui::SelectableLabel::new(
+                                                sb == SortBy::Perms,
+                                                RichText::new(lbl).strong().small(),
+                                            ),
                                         );
-                                        if r.clicked() && !r.double_clicked() {
+                                        if r.double_clicked() {
                                             if sb == SortBy::Perms {
                                                 self.panes[pane_idx].sort_asc =
                                                     !self.panes[pane_idx].sort_asc;
@@ -3239,11 +3894,14 @@ impl AgyFilesApp {
                                         } else {
                                             "Type".into()
                                         };
-                                        let r = ui.selectable_label(
-                                            sb == SortBy::Kind,
-                                            RichText::new(lbl).strong().small(),
+                                        let r = ui.add_sized(
+                                            [ui.available_width(), 18.0],
+                                            egui::SelectableLabel::new(
+                                                sb == SortBy::Kind,
+                                                RichText::new(lbl).strong().small(),
+                                            ),
                                         );
-                                        if r.clicked() && !r.double_clicked() {
+                                        if r.double_clicked() {
                                             if sb == SortBy::Kind {
                                                 self.panes[pane_idx].sort_asc =
                                                     !self.panes[pane_idx].sort_asc;
@@ -3274,11 +3932,14 @@ impl AgyFilesApp {
                                         } else {
                                             "Size".into()
                                         };
-                                        let r = ui.selectable_label(
-                                            sb == SortBy::Size,
-                                            RichText::new(lbl).strong().small(),
+                                        let r = ui.add_sized(
+                                            [ui.available_width(), 18.0],
+                                            egui::SelectableLabel::new(
+                                                sb == SortBy::Size,
+                                                RichText::new(lbl).strong().small(),
+                                            ),
                                         );
-                                        if r.clicked() && !r.double_clicked() {
+                                        if r.double_clicked() {
                                             if sb == SortBy::Size {
                                                 self.panes[pane_idx].sort_asc =
                                                     !self.panes[pane_idx].sort_asc;
@@ -3309,11 +3970,14 @@ impl AgyFilesApp {
                                         } else {
                                             "Modified".into()
                                         };
-                                        let r = ui.selectable_label(
-                                            sb == SortBy::Modified,
-                                            RichText::new(lbl).strong().small(),
+                                        let r = ui.add_sized(
+                                            [ui.available_width(), 18.0],
+                                            egui::SelectableLabel::new(
+                                                sb == SortBy::Modified,
+                                                RichText::new(lbl).strong().small(),
+                                            ),
                                         );
-                                        if r.clicked() && !r.double_clicked() {
+                                        if r.double_clicked() {
                                             if sb == SortBy::Modified {
                                                 self.panes[pane_idx].sort_asc =
                                                     !self.panes[pane_idx].sort_asc;
@@ -3507,6 +4171,37 @@ impl AgyFilesApp {
                                                         .size(row_font)
                                                 };
                                                 ui.add(egui::Label::new(name_text).truncate());
+                                                if let Some(ref gi) = self.panes[pane_idx].git_info {
+                                                    if let Some(st) = gi.statuses.get(&entry.path) {
+                                                        let col = match st {
+                                                            crate::git_status::GitFileState::Modified => Color32::from_rgb(245, 176, 65),
+                                                            crate::git_status::GitFileState::Added => Color32::from_rgb(46, 204, 113),
+                                                            crate::git_status::GitFileState::Untracked => Color32::from_rgb(130, 170, 255),
+                                                            crate::git_status::GitFileState::Deleted | crate::git_status::GitFileState::Conflict => Color32::from_rgb(236, 112, 99),
+                                                            crate::git_status::GitFileState::Renamed => Color32::from_rgb(187, 134, 252),
+                                                        };
+                                                        ui.label(RichText::new(st.badge()).small().strong().color(col));
+                                                    }
+                                                }
+                                                if self.compare_mode {
+                                                    if let Some(ref cmp) = self.compare_result {
+                                                        let map = if pane_idx == 0 { &cmp.left_map } else { &cmp.right_map };
+                                                        if let Some(diff) = map.get(&entry.name) {
+                                                            match diff {
+                                                                SyncDiff::OnlyHere => {
+                                                                    ui.label(RichText::new("＋").small().color(Color32::from_rgb(46, 204, 113)));
+                                                                }
+                                                                SyncDiff::NewerHere => {
+                                                                    ui.label(RichText::new("↑").small().color(Color32::from_rgb(61, 174, 233)));
+                                                                }
+                                                                SyncDiff::OlderHere => {
+                                                                    ui.label(RichText::new("↓").small().color(Color32::from_rgb(245, 176, 65)));
+                                                                }
+                                                                SyncDiff::Same => {}
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             },
                                         );
 
@@ -3573,7 +4268,11 @@ impl AgyFilesApp {
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(if entry.is_dir {
-                                                                "—".into()
+                                                                self.panes[pane_idx]
+                                                                    .dir_sizes
+                                                                    .get(&entry.path)
+                                                                    .map(|s| format_size(*s))
+                                                                    .unwrap_or_else(|| "—".into())
                                                             } else {
                                                                 format_size(entry.size)
                                                             })
@@ -3688,12 +4387,8 @@ impl AgyFilesApp {
                                         || lower_name.ends_with(".tar"))
                                     && ui.button("📦 Extract Here").clicked()
                                 {
-                                    match extract_archive(&entry.path) {
-                                        Ok(m) | Err(m) => {
-                                            self.status_msg = m;
-                                            self.reload_all_panes();
-                                        }
-                                    }
+                                    self.task_manager.spawn_extract(entry.path.clone());
+                                    self.show_tasks_drawer = true;
                                     ui.close_menu();
                                 }
                                 if ui.button("📦 Compress to .tar.gz").clicked() {
@@ -3703,12 +4398,8 @@ impl AgyFilesApp {
                                         paths.push(entry.path.clone());
                                     }
                                     let dir = self.panes[pane_idx].current_dir.clone();
-                                    match compress_to_tar_gz(&paths, &dir) {
-                                        Ok(m) | Err(m) => {
-                                            self.status_msg = m;
-                                            self.reload_all_panes();
-                                        }
-                                    }
+                                    self.task_manager.spawn_compress(paths, dir);
+                                    self.show_tasks_drawer = true;
                                     ui.close_menu();
                                 }
                                 if ui.button("🔗 Create Symlink Here").clicked() {
@@ -3876,6 +4567,16 @@ impl AgyFilesApp {
                 {
                     self.config.save();
                 }
+                if ui
+                    .checkbox(
+                        &mut self.config.auto_watch_fs,
+                        "Auto-watch local folders for live refresh",
+                    )
+                    .changed()
+                {
+                    self.config.save();
+                    self.sync_watcher();
+                }
 
                 ui.add_space(10.0);
                 ui.label(RichText::new("Display, View Mode & Toolbar Icons (Dolphin-style)").strong());
@@ -3969,7 +4670,8 @@ impl AgyFilesApp {
                 );
                 egui::Grid::new("hk_grid")
                     .num_columns(3)
-                    .spacing([12.0, 4.0])
+                    .min_col_width(200.0)
+                    .spacing([14.0, 6.0])
                     .show(ui, |ui| {
                         let captured = if self.recording_hotkey.is_some() {
                             capture_keystroke(ctx)
@@ -4017,7 +4719,7 @@ impl AgyFilesApp {
                             ("toggle_hidden", "Toggle Hidden", &mut hk.toggle_hidden),
                             ("parent_dir", "Parent Directory", &mut hk.parent_dir),
                             ("refresh", "Refresh", &mut hk.refresh),
-                            ("quit", "Quit App", &mut hk.quit),
+                            ("quit", "Close Program", &mut hk.quit),
                             ("go_top", "Jump to Top", &mut hk.go_top),
                             ("go_bottom", "Jump to Bottom", &mut hk.go_bottom),
                             ("half_page_up", "Half Page Up", &mut hk.half_page_up),
@@ -4027,6 +4729,10 @@ impl AgyFilesApp {
                             ("yank_files", "Copy Files to Buffer", &mut hk.yank_files),
                             ("cut_files", "Cut Files to Buffer", &mut hk.cut_files),
                             ("paste_files", "Paste Files from Buffer", &mut hk.paste_files),
+                            ("quick_jump", "Quick-Jump (Recent & zoxide)", &mut hk.quick_jump),
+                            ("dir_sizes", "Compute Subfolder Sizes", &mut hk.dir_sizes),
+                            ("visual_select", "Visual Selection Mode", &mut hk.visual_select),
+                            ("compare_panes", "Compare Left & Right Panes", &mut hk.compare_panes),
                             ("jump_search", "Jump Search (/)", &mut hk.jump_search),
                             ("next_match", "Next Jump Match", &mut hk.next_match),
                             ("prev_match", "Prev Jump Match", &mut hk.prev_match),
@@ -4034,7 +4740,7 @@ impl AgyFilesApp {
                         ] {
                             let is_rec = self.recording_hotkey.as_deref() == Some(id);
                             ui.label(label);
-                            ui.text_edit_singleline(val)
+                            ui.add_sized([340.0, 22.0], egui::TextEdit::singleline(val))
                                 .on_hover_text("Comma-separated bindings & Emacs chords, e.g.: F3, Ctrl+X 3");
                             ui.horizontal(|ui| {
                                 if is_rec {
@@ -4646,6 +5352,33 @@ impl AgyFilesApp {
                         if ui.button("Cancel").clicked() || esc {
                             keep = false;
                         }
+                        if ui
+                            .button("Run in Console")
+                            .on_hover_text("Run interactively in built-in console (recommended for GlobalProtect / 2FA)")
+                            .clicked()
+                        {
+                            let cmd = if !entry.server.trim().is_empty() {
+                                let proto = if entry.protocol.trim().is_empty() {
+                                    "gp"
+                                } else {
+                                    entry.protocol.trim()
+                                };
+                                format!(
+                                    "sudo openconnect --protocol={} {}\n",
+                                    proto,
+                                    entry.server.trim()
+                                )
+                            } else {
+                                format!("{}\n", entry.connect_cmd.trim())
+                            };
+                            self.config.show_console = true;
+                            self.focus_area = FocusArea::Console;
+                            self.console.focused = true;
+                            self.focus_console_input = true;
+                            self.console.send_raw(cmd.as_bytes());
+                            self.status_msg = format!("Running {} in console...", entry.name);
+                            keep = false;
+                        }
                         if ui.button("Connect").clicked() || enter {
                             // Save username convenience (never save passwords)
                             if let Some(cv) = self
@@ -4784,6 +5517,369 @@ impl AgyFilesApp {
                 None
             };
         }
+
+        if self.show_tasks_drawer {
+            let mut open = true;
+            egui::Window::new("⏳ Background Tasks")
+                .open(&mut open)
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Clear Finished").clicked() {
+                            self.task_manager.clear_finished();
+                        }
+                    });
+                    ui.separator();
+                    let snaps = self.task_manager.snapshots().to_vec();
+                    if snaps.is_empty() {
+                        ui.label(RichText::new("No tasks yet").weak());
+                    } else {
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            for t in snaps.iter().rev() {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&t.label).small().strong());
+                                    match &t.status {
+                                        TaskStatus::Running => {
+                                            let frac = (t.done as f32) / (t.total.max(1) as f32);
+                                            ui.add(egui::ProgressBar::new(frac).desired_width(100.0));
+                                            if ui.small_button("Cancel").clicked() {
+                                                self.task_manager.cancel(t.id);
+                                            }
+                                        }
+                                        TaskStatus::Completed(m) => {
+                                            ui.label(RichText::new(format!("✓ {}", m)).small().color(Color32::from_rgb(46, 204, 113)));
+                                        }
+                                        TaskStatus::Failed(m) => {
+                                            ui.label(RichText::new(format!("✕ {}", m)).small().color(Color32::from_rgb(236, 112, 99)));
+                                        }
+                                        TaskStatus::Cancelled => {
+                                            ui.label(RichText::new("Cancelled").small().weak());
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+            if !open {
+                self.show_tasks_drawer = false;
+            }
+        }
+
+        if let Some(mut st) = self.bulk_rename_modal.take() {
+            let mut keep = true;
+            let mut recompute = false;
+            egui::Window::new(format!("✏ Batch Rename ({} items)", st.paths.len()))
+                .collapsible(false)
+                .default_width(560.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(st.tab == 0, "Find / Replace").clicked() {
+                            st.tab = 0;
+                            recompute = true;
+                        }
+                        if ui.selectable_label(st.tab == 1, "Template (###)").clicked() {
+                            st.tab = 1;
+                            recompute = true;
+                        }
+                        if ui.selectable_label(st.tab == 2, "Edit in Editor").clicked() {
+                            st.tab = 2;
+                        }
+                    });
+                    ui.separator();
+
+                    if st.tab == 0 {
+                        ui.horizontal(|ui| {
+                            ui.label("Find:");
+                            let r1 = ui.text_edit_singleline(&mut st.find);
+                            if r1.has_focus() {
+                                self.text_input_focused = true;
+                            }
+                            recompute |= r1.changed();
+                            ui.label("Replace:");
+                            let r2 = ui.text_edit_singleline(&mut st.replace);
+                            if r2.has_focus() {
+                                self.text_input_focused = true;
+                            }
+                            recompute |= r2.changed();
+                        });
+                        ui.horizontal(|ui| {
+                            recompute |= ui.checkbox(&mut st.use_regex, "Regex").changed();
+                            recompute |= ui.checkbox(&mut st.case_sensitive, "Case sensitive").changed();
+                        });
+                    } else if st.tab == 1 {
+                        ui.horizontal(|ui| {
+                            ui.label("Pattern:");
+                            let r = ui.text_edit_singleline(&mut st.template);
+                            if r.has_focus() {
+                                self.text_input_focused = true;
+                            }
+                            recompute |= r.changed();
+                            ui.label(RichText::new("Use ### for padded number, {name}, {ext}").small().weak());
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            if ui.button("Open List in Editor").clicked() {
+                                match prepare_editor_rename_file(&st.paths) {
+                                    Ok(f) => {
+                                        let _ = open_in_command(&self.config.editor_cmd, &f);
+                                        st.editor_file = Some(f);
+                                    }
+                                    Err(e) => st.plan_error = Some(e),
+                                }
+                            }
+                            if let Some(ref f) = st.editor_file {
+                                if ui.button("Reload Edited List").clicked() {
+                                    match parse_editor_rename_file(&st.paths, f) {
+                                        Ok(p) => {
+                                            st.plan = p;
+                                            st.plan_error = None;
+                                        }
+                                        Err(e) => st.plan_error = Some(e),
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    if recompute {
+                        let mode = if st.tab == 0 {
+                            BulkRenameMode::FindReplace {
+                                find: st.find.clone(),
+                                replace: st.replace.clone(),
+                                use_regex: st.use_regex,
+                                case_sensitive: st.case_sensitive,
+                            }
+                        } else {
+                            BulkRenameMode::Template {
+                                pattern: st.template.clone(),
+                                start: st.start,
+                                step: st.step,
+                            }
+                        };
+                        match build_rename_plan(&st.paths, &mode) {
+                            Ok(p) => {
+                                st.plan = p;
+                                st.plan_error = None;
+                            }
+                            Err(e) => st.plan_error = Some(e),
+                        }
+                    }
+
+                    if let Some(ref err) = st.plan_error {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(236, 112, 99)));
+                    }
+
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        for item in &st.plan {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&item.old_name).small().weak());
+                                ui.label("→");
+                                if let Some(ref err) = item.error {
+                                    ui.label(RichText::new(format!("{} ({})", item.new_name, err)).small().color(Color32::from_rgb(236, 112, 99)));
+                                } else {
+                                    ui.label(RichText::new(&item.new_name).small().strong());
+                                }
+                            });
+                        }
+                    });
+
+                    let has_errors = st.plan_error.is_some() || st.plan.iter().any(|i| i.error.is_some());
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                        if ui.add_enabled(!has_errors, egui::Button::new("Apply Rename")).clicked() {
+                            match execute_rename_plan(&st.plan) {
+                                Ok(n) => {
+                                    self.status_msg = format!("Renamed {} item(s)", n);
+                                    self.reload_all_panes();
+                                    keep = false;
+                                }
+                                Err(e) => st.plan_error = Some(e),
+                            }
+                        }
+                    });
+                });
+            if keep {
+                self.bulk_rename_modal = Some(st);
+            }
+        }
+
+        if let Some(mut qj) = self.quick_jump_modal.take() {
+            let mut keep = true;
+            let ranked = merge_and_rank(&qj.query, &self.config.recent_dirs, &qj.zoxide_paths);
+            if qj.selected_idx >= ranked.len() {
+                qj.selected_idx = ranked.len().saturating_sub(1);
+            }
+            egui::Window::new("⚡ Quick-Jump (Recent & zoxide)")
+                .collapsible(false)
+                .default_width(480.0)
+                .show(ctx, |ui| {
+                    let r = ui.text_edit_singleline(&mut qj.query);
+                    if qj.need_focus {
+                        r.request_focus();
+                        qj.need_focus = false;
+                    }
+                    if r.has_focus() {
+                        self.text_input_focused = true;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) && qj.selected_idx + 1 < ranked.len() {
+                        qj.selected_idx += 1;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && qj.selected_idx > 0 {
+                        qj.selected_idx -= 1;
+                    }
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for (idx, p) in ranked.iter().enumerate() {
+                            let sel = idx == qj.selected_idx;
+                            if ui.selectable_label(sel, p.display().to_string()).clicked() {
+                                let pane_idx = self.active_pane;
+                                self.navigate_pane(pane_idx, p.clone());
+                                keep = false;
+                            }
+                        }
+                    });
+
+                    if enter {
+                        if let Some(p) = ranked.get(qj.selected_idx) {
+                            let pane_idx = self.active_pane;
+                            self.navigate_pane(pane_idx, p.clone());
+                        }
+                        keep = false;
+                    } else if esc {
+                        keep = false;
+                    }
+                });
+            if keep {
+                self.quick_jump_modal = Some(qj);
+            }
+        }
+
+        if let Some((select_mode, mut pat, mut need_focus)) = self.glob_select_modal.take() {
+            let mut keep = true;
+            let title = if select_mode { "Select by Glob (+)" } else { "Deselect by Glob (-)" };
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    let r = ui.text_edit_singleline(&mut pat);
+                    if need_focus {
+                        r.request_focus();
+                        need_focus = false;
+                    }
+                    if r.has_focus() {
+                        self.text_input_focused = true;
+                    }
+                    let matches = select_matching(&self.active().entries, &pat);
+                    ui.label(RichText::new(format!("{} matching item(s)", matches.len())).small().weak());
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() || esc {
+                            keep = false;
+                        }
+                        if ui.button("Apply").clicked() || enter {
+                            let pane = self.active_mut();
+                            for p in matches {
+                                if select_mode {
+                                    pane.selected.insert(p);
+                                } else {
+                                    pane.selected.remove(&p);
+                                }
+                            }
+                            keep = false;
+                        }
+                    });
+                });
+            if keep {
+                self.glob_select_modal = Some((select_mode, pat, need_focus));
+            }
+        }
+
+        if let Some((l2r, files, dest_dir)) = self.sync_confirm_modal.take() {
+            let mut keep = true;
+            let dir_lbl = if l2r { "Left → Right" } else { "Right → Left" };
+            egui::Window::new(format!("⇄ Confirm Sync ({})", dir_lbl))
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Copy {} missing/newer file(s) to {}? (No files will be deleted.)",
+                        files.len(),
+                        dest_dir.display()
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                        if ui.button("Sync").clicked() {
+                            self.task_manager.spawn_copy_or_move(
+                                files.clone(),
+                                dest_dir.clone(),
+                                false,
+                                true,
+                            );
+                            self.show_tasks_drawer = true;
+                            keep = false;
+                        }
+                    });
+                });
+            if keep {
+                self.sync_confirm_modal = Some((l2r, files, dest_dir));
+            }
+        }
+
+        if self.show_about_modal {
+            let mut open = true;
+            egui::Window::new("About AgyFiles")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(520.0)
+                .show(ctx, |ui| {
+                    ui.heading(format!("AgyFiles v{}", env!("CARGO_PKG_VERSION")));
+                    ui.label(
+                        RichText::new("Created in Antigravity by Prof. Andrés Reyes,")
+                            .strong(),
+                    );
+                    ui.label("Department of Chemistry, Universidad Nacional de Colombia.");
+                    ui.add_space(6.0);
+                    ui.label(
+                        "AgyFiles is a fast, lightweight, KDE Breeze-styled Linux file explorer built in Rust, \
+                         designed to integrate seamlessly with agemacs, agymol, and agydesk.",
+                    );
+                    ui.add_space(6.0);
+                    for (title, desc) in [
+                        ("Dual-Pane & Dolphin-Style File Manager:", "Resizable columns, tabs, live filesystem watching, on-demand folder sizes, and dual-pane compare/sync."),
+                        ("Real Interactive Console:", "Persistent VT100 bash -i PTY synced to active folder (F4), resizable (Ctrl+↑/↓), with $f/$fx injection."),
+                        ("Remote & VPN Integration:", "SSH/SFTP, FTP, NetworkManager, Tailscale, and custom VPNs (including interactive GlobalProtect/console mode)."),
+                        ("Smart Preview Studio:", "Syntax-highlighted code with line numbers, images, PDFs, archives, Git status badges, and molecular structure previews."),
+                        ("Power-User Ops & Safeguards:", "Batch/Regex/Editor rename with two-phase staging, lf & Dolphin shortcuts, visual & glob selection, quick-jump (zoxide), background task queue, and Smart Clean."),
+                    ] {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("•").strong());
+                            ui.label(RichText::new(title).strong());
+                            ui.label(desc);
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Licensed under the MIT License").small().weak());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                self.show_about_modal = false;
+                            }
+                        });
+                    });
+                });
+            if !open {
+                self.show_about_modal = false;
+            }
+        }
     }
 }
 
@@ -4805,6 +5901,22 @@ impl AgyFilesApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&self.status_msg).small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let running = self.task_manager.running_count();
+                    let total_tasks = self.task_manager.snapshots().len();
+                    if total_tasks > 0 {
+                        let lbl = if running > 0 {
+                            format!("⏳ {} running", running)
+                        } else {
+                            format!("✓ {} tasks", total_tasks)
+                        };
+                        if ui
+                            .selectable_label(self.show_tasks_drawer, RichText::new(lbl).small())
+                            .on_hover_text("Toggle background tasks queue")
+                            .clicked()
+                        {
+                            self.show_tasks_drawer = !self.show_tasks_drawer;
+                        }
+                    }
                     let free_str = if self.cached_free_space.is_empty() {
                         String::new()
                     } else {
@@ -5201,6 +6313,62 @@ mod focus_tests {
         assert_eq!(app.active_pane, 1);
         send_key(&mut app, egui::Key::K, egui::Modifiers::NONE);
         assert_eq!(app.panes[1].cursor_idx, Some(1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pane_frame_colors_distinguish_active_and_inactive() {
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let (active_fill, active_border) = AgyFilesApp::pane_frame_colors(&visuals, true);
+            let (inactive_fill, inactive_border) = AgyFilesApp::pane_frame_colors(&visuals, false);
+            assert_ne!(active_fill, inactive_fill);
+            assert_ne!(active_border, inactive_border);
+        }
+    }
+
+    #[test]
+    fn test_visual_selection_and_alt_shift_guard() {
+        let dir = std::env::temp_dir().join(format!("agyfiles_vis_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "1").unwrap();
+        fs::write(dir.join("s.txt"), "2").unwrap();
+
+        let mut app = AgyFilesApp::new(Some(dir.clone()));
+        app.config.show_preview = false;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            app.render_explorer_frame(c);
+        });
+
+        let send_key = |app: &mut AgyFilesApp, key: egui::Key, modifiers: egui::Modifiers| {
+            let mut raw = egui::RawInput::default();
+            raw.modifiers = modifiers;
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let _ = ctx.run(raw, |c| {
+                app.render_explorer_frame(c);
+            });
+        };
+
+        // Alt+Shift+S must NOT jump to s.txt (Alt+letter guard ignores shift)
+        assert_eq!(app.panes[0].cursor_idx, Some(0));
+        send_key(&mut app, egui::Key::S, egui::Modifiers::ALT | egui::Modifiers::SHIFT);
+        assert_eq!(app.panes[0].cursor_idx, Some(0));
+
+        // Shift+V enters visual mode, j extends selection to 2 items, Esc exits visual mode
+        send_key(&mut app, egui::Key::V, egui::Modifiers::SHIFT);
+        assert_eq!(app.panes[0].visual_anchor, Some(0));
+        send_key(&mut app, egui::Key::J, egui::Modifiers::NONE);
+        assert_eq!(app.panes[0].selected.len(), 2);
+        send_key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(app.panes[0].visual_anchor, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,11 +1,19 @@
 mod app;
+mod bulk_rename;
 mod config;
 mod console;
+mod dir_sync;
 mod fs_ops;
+mod git_status;
+mod glob_select;
 mod preview;
+mod quick_jump;
 mod remote;
 mod search;
 mod smart_clean;
+mod syntax;
+mod tasks;
+mod watcher;
 
 use app::AgyFilesApp;
 use eframe::egui;
@@ -55,10 +63,38 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+fn install_fallback_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let candidates = [
+        ("noto_symbols2", "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"),
+        ("dejavu_sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    ];
+    for (name, path) in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                name.to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push(name.to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push(name.to_owned());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
     eframe::run_native(
         "AgyFiles",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            install_fallback_fonts(&cc.egui_ctx);
             let mut app = AgyFilesApp::new(initial_dir);
             app.print_last_dir = print_last_dir;
             app.last_dir_file = last_dir_file;

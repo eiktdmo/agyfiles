@@ -113,6 +113,13 @@ Open **⚙ Settings → Hotkeys** to view or change any shortcut. Supports singl
 | Toggle Preview Pane | `F11` |
 | Resize Preview Pane | `Ctrl+←` / `Ctrl+→` |
 | Toggle Interactive Console | `F4` |
+| Resize Console Height | `Ctrl+↑` / `Ctrl+↓` |
+| Visit Console in Focus Cycle | `Alt+Tab` / `Ctrl+Tab` |
+| Jump to File by First Letter | `Alt+<letter>` / `Alt+<digit>` |
+| Quick-Jump (Recent & `zoxide`) | `Ctrl+J` |
+| Compute Subfolder Sizes | `Alt+Shift+S` |
+| Visual Selection Mode | `Shift+V` |
+| Compare Left & Right Panes | `Alt+Shift+C` |
 | Open Console with `$f` / `$fx` | `$` (`Shift+4`) |
 | Run Calculation in Console | `R` |
 | Toggle `tail -f` on Preview | `T` |
@@ -120,3 +127,17 @@ Open **⚙ Settings → Hotkeys** to view or change any shortcut. Supports singl
 | Open in `agydesk` | `Ctrl+G` |
 | Toggle Hidden Files | `Ctrl+H` |
 | Quit | `Ctrl+Q` |
+
+---
+
+## 7. Power-User Features & Safeguards
+
+- **Live Filesystem Watching**: Local folders auto-refresh (250 ms debounce) when files change externally; slow network mounts are skipped automatically.
+- **Batch / Bulk Rename (`F2` with ≥2 files selected)**: Supports Find/Replace (with Regex), `###` sequence templates, and **Edit in `agemacs`**. Uses two-phase staging so cyclic renames (`a↔b`) succeed safely, and blocks apply on any invalid name or collision.
+- **Per-File Git Status**: Displays `[⎇ branch]` in the pane header and `M` / `A` / `?` / `D` / `R` / `!` badges beside files (skipped on remote mounts).
+- **On-Demand Folder Sizes (`Alt+Shift+S` or `📊 Sizes`)**: Computes subfolder sizes asynchronously in the background.
+- **Quick-Jump (`Ctrl+J` or `⚡ Jump`)**: Fuzzy-searches your recent directories and `zoxide` history.
+- **Visual Selection (`Shift+V`)**: Anchor at cursor and move `↑`/`↓` or `k`/`j` to select a contiguous range (`Esc` to exit).
+- **Background Tasks Queue**: Copy/move/sync operations run in the background with progress bars and cancellation (`⏳` in the status bar).
+- **Syntax-Highlighted Previews**: Code, config, and HPC/molecule input files are highlighted in the preview pane (toggle with `🎨 Syntax`).
+- **Dual-Pane Compare & Sync (`Alt+Shift+C` or `⇄ Compare`)**: Highlights `＋` (only here), `↑` (newer), and `↓` (older) files with additive/update-only sync confirmation (never deletes files).

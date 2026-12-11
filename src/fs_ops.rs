@@ -44,7 +44,7 @@ pub fn read_dir_entries(dir: &Path, show_hidden: bool) -> Result<Vec<FileEntry>,
         if !show_hidden && is_hidden {
             continue;
         }
-        let meta = item.metadata().ok();
+        let meta = fs::metadata(&path).or_else(|_| item.metadata()).ok();
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let size = if is_dir {
             0
@@ -163,7 +163,7 @@ pub fn list_subdirs(dir: &Path, show_hidden: bool) -> Vec<PathBuf> {
             if !show_hidden && name.starts_with('.') {
                 return None;
             }
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            if e.path().is_dir() {
                 Some(e.path())
             } else {
                 None

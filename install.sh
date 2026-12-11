@@ -26,6 +26,7 @@ Comment=Fast KDE-styled file explorer integrated with agemacs, agymol, and glint
 Exec=$BIN_DST %u
 Icon=agyfiles
 Terminal=false
+StartupNotify=false
 Categories=System;FileTools;FileManager;KDE;
 MimeType=inode/directory;
 EOF

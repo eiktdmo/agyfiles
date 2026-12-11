@@ -179,13 +179,15 @@ pub fn connect_custom_vpn(
             c.args(["-S", "openconnect"]);
             c
         } else {
-            let mut c = Command::new("pkexec");
+            let mut c = Command::new("sudo");
             c.arg("openconnect");
             c
         };
         cmd.arg(format!("--protocol={}", proto))
-            .arg("--background")
-            .arg("--passwd-on-stdin");
+            .arg("--background");
+        if !vpn_pass.is_empty() {
+            cmd.arg("--passwd-on-stdin");
+        }
         if !username.trim().is_empty() {
             cmd.arg(format!("--user={}", username.trim()));
         }
