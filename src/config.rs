@@ -10,6 +10,15 @@ pub enum ThemeMode {
     Light,
 }
 
+impl ThemeMode {
+    pub fn toggle(&mut self) {
+        *self = match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        };
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DateFormat {
     Relative,

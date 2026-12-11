@@ -300,6 +300,33 @@ pub fn parse_editor_rename_file(
     Ok(items)
 }
 
+/// Parse and validate edited rename lines against original filenames.
+pub fn parse_editor_rename_lines(
+    originals: &[String],
+    edited_lines: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    if originals.len() != edited_lines.len() {
+        return Err(format!(
+            "Line count mismatch: expected {} lines, got {}",
+            originals.len(),
+            edited_lines.len()
+        ));
+    }
+
+    let mut seen_targets = HashSet::with_capacity(edited_lines.len());
+    let mut pairs = Vec::with_capacity(originals.len());
+
+    for (orig, new_name) in originals.iter().zip(edited_lines.iter()) {
+        validate_filename(new_name)?;
+        if !seen_targets.insert(new_name.as_str()) {
+            return Err(format!("Duplicate target filename: {}", new_name));
+        }
+        pairs.push((orig.clone(), new_name.clone()));
+    }
+
+    Ok(pairs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,5 +462,39 @@ mod tests {
         assert!(plan.iter().all(|i| i.error.is_none()));
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_editor_rename_lines_valid_and_safeguards() {
+        let originals = vec!["a.txt".to_string(), "b.txt".to_string()];
+
+        // Valid rename
+        let valid = vec!["x.txt".to_string(), "y.txt".to_string()];
+        let parsed = parse_editor_rename_lines(&originals, &valid).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("a.txt".to_string(), "x.txt".to_string()),
+                ("b.txt".to_string(), "y.txt".to_string()),
+            ]
+        );
+
+        // Line count mismatch
+        let mismatch = vec!["x.txt".to_string()];
+        assert!(parse_editor_rename_lines(&originals, &mismatch).is_err());
+
+        // Empty name
+        let empty = vec!["".to_string(), "y.txt".to_string()];
+        assert!(parse_editor_rename_lines(&originals, &empty).is_err());
+
+        // Path separators
+        let slash = vec!["dir/x.txt".to_string(), "y.txt".to_string()];
+        assert!(parse_editor_rename_lines(&originals, &slash).is_err());
+        let backslash = vec!["dir\\x.txt".to_string(), "y.txt".to_string()];
+        assert!(parse_editor_rename_lines(&originals, &backslash).is_err());
+
+        // Duplicate targets
+        let dup = vec!["same.txt".to_string(), "same.txt".to_string()];
+        assert!(parse_editor_rename_lines(&originals, &dup).is_err());
     }
 }

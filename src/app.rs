@@ -505,59 +505,7 @@ impl AgyFilesApp {
             return;
         }
         self.applied_theme = Some(self.config.theme);
-        let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = Vec2::new(8.0, 5.0);
-        style.spacing.button_padding = Vec2::new(8.0, 4.0);
-        style.spacing.indent = 16.0;
-
-        let mut visuals = match self.config.theme {
-            ThemeMode::Dark => {
-                let mut v = egui::Visuals::dark();
-                // Refined KDE Breeze Dark with crisp box borders & high-contrast text
-                v.panel_fill = Color32::from_rgb(24, 27, 30);
-                v.window_fill = Color32::from_rgb(32, 36, 40);
-                v.extreme_bg_color = Color32::from_rgb(15, 17, 20);
-                v.faint_bg_color = Color32::from_rgb(30, 34, 38);
-                v.selection.bg_fill = Color32::from_rgb(41, 128, 185);
-                v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(127, 219, 255));
-                v.hyperlink_color = Color32::from_rgb(61, 174, 233);
-                v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(65, 72, 82));
-                v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(225, 230, 236));
-                v.widgets.inactive.bg_fill = Color32::from_rgb(40, 45, 52);
-                v.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 40, 46);
-                v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(88, 97, 110));
-                v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(235, 238, 242));
-                v.widgets.hovered.bg_fill = Color32::from_rgb(52, 60, 70);
-                v.widgets.hovered.bg_stroke = Stroke::new(1.2, Color32::from_rgb(61, 174, 233));
-                v.widgets.active.bg_fill = Color32::from_rgb(41, 128, 185);
-                v
-            }
-            ThemeMode::Light => {
-                let mut v = egui::Visuals::light();
-                // Crisp KDE Breeze Light (Dolphin-inspired)
-                v.panel_fill = Color32::from_rgb(239, 241, 244);
-                v.window_fill = Color32::from_rgb(255, 255, 255);
-                v.extreme_bg_color = Color32::from_rgb(255, 255, 255);
-                v.faint_bg_color = Color32::from_rgb(245, 247, 250);
-                v.selection.bg_fill = Color32::from_rgb(61, 174, 233);
-                v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(41, 128, 185));
-                v.hyperlink_color = Color32::from_rgb(41, 128, 185);
-                v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(214, 220, 226));
-                v.widgets.inactive.bg_fill = Color32::from_rgb(248, 249, 251);
-                v.widgets.inactive.weak_bg_fill = Color32::from_rgb(242, 244, 247);
-                v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(214, 220, 226));
-                v.widgets.hovered.bg_fill = Color32::from_rgb(225, 240, 250);
-                v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(61, 174, 233));
-                v.widgets.active.bg_fill = Color32::from_rgb(61, 174, 233);
-                v
-            }
-        };
-        visuals.window_corner_radius = egui::CornerRadius::same(10);
-        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-        visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
-        style.visuals = visuals;
-        ctx.set_style(style);
+        apply_modern_theme(ctx, self.config.theme == ThemeMode::Dark);
     }
 
     fn navigate_pane(&mut self, pane_idx: usize, dir: PathBuf) {
@@ -1014,7 +962,7 @@ impl AgyFilesApp {
         if self.dual_pane {
             order.push(FocusArea::Pane(1));
         }
-        if self.is_preview_editable() {
+        if self.config.show_preview {
             order.push(FocusArea::Preview);
         }
         if self.config.show_console {
@@ -1833,14 +1781,26 @@ impl AgyFilesApp {
             self.active_pane = idx;
         }
 
+        let is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let is_left_extreme = matches!(self.focus_area, FocusArea::Sidebar);
+        let is_right_extreme = matches!(self.focus_area, FocusArea::Preview)
+            || (!self.config.show_preview && (!self.dual_pane || self.active_pane == 1));
+
         ctx.input_mut(|i| {
-            // Ctrl+Left / Ctrl+Right: adjust preview pane width (like agymol)
+            // Ctrl+Left / Ctrl+Right: move active pane's barrier;
+            // inactive at left/right extremes when in fullscreen mode.
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowLeft) {
+                if is_fullscreen && is_left_extreme {
+                    return;
+                }
                 self.config.show_preview = true;
                 self.preview_width = (self.preview_width + 40.0).min(720.0);
                 return;
             }
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowRight) {
+                if is_fullscreen && is_right_extreme {
+                    return;
+                }
                 self.preview_width = (self.preview_width - 40.0).max(200.0);
                 return;
             }
@@ -3796,7 +3756,7 @@ impl AgyFilesApp {
                     ThemeMode::Light => Color32::from_rgb(235, 239, 244),
                 };
 
-                let header_resp = egui::Frame::NONE
+                egui::Frame::NONE
                     .fill(header_bg)
                     .corner_radius(egui::CornerRadius::same(4))
                     .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, 4))
@@ -3820,12 +3780,12 @@ impl AgyFilesApp {
                                     if ui
                                         .add_sized(
                                             [ui.available_width(), 18.0],
-                                            egui::SelectableLabel::new(
-                                                sb == SortBy::Name,
+                                            egui::Button::new(
                                                 RichText::new(lbl).strong().small(),
-                                            ),
+                                            )
+                                            .selected(sb == SortBy::Name),
                                         )
-                                        .double_clicked()
+                                        .clicked()
                                     {
                                         if sb == SortBy::Name {
                                             self.panes[pane_idx].sort_asc =
@@ -3858,12 +3818,12 @@ impl AgyFilesApp {
                                         };
                                         let r = ui.add_sized(
                                             [ui.available_width(), 18.0],
-                                            egui::SelectableLabel::new(
-                                                sb == SortBy::Perms,
+                                            egui::Button::new(
                                                 RichText::new(lbl).strong().small(),
-                                            ),
+                                            )
+                                            .selected(sb == SortBy::Perms),
                                         );
-                                        if r.double_clicked() {
+                                        if r.clicked() {
                                             if sb == SortBy::Perms {
                                                 self.panes[pane_idx].sort_asc =
                                                     !self.panes[pane_idx].sort_asc;
@@ -3896,12 +3856,12 @@ impl AgyFilesApp {
                                         };
                                         let r = ui.add_sized(
                                             [ui.available_width(), 18.0],
-                                            egui::SelectableLabel::new(
-                                                sb == SortBy::Kind,
+                                            egui::Button::new(
                                                 RichText::new(lbl).strong().small(),
-                                            ),
+                                            )
+                                            .selected(sb == SortBy::Kind),
                                         );
-                                        if r.double_clicked() {
+                                        if r.clicked() {
                                             if sb == SortBy::Kind {
                                                 self.panes[pane_idx].sort_asc =
                                                     !self.panes[pane_idx].sort_asc;
@@ -3934,12 +3894,12 @@ impl AgyFilesApp {
                                         };
                                         let r = ui.add_sized(
                                             [ui.available_width(), 18.0],
-                                            egui::SelectableLabel::new(
-                                                sb == SortBy::Size,
+                                            egui::Button::new(
                                                 RichText::new(lbl).strong().small(),
-                                            ),
+                                            )
+                                            .selected(sb == SortBy::Size),
                                         );
-                                        if r.double_clicked() {
+                                        if r.clicked() {
                                             if sb == SortBy::Size {
                                                 self.panes[pane_idx].sort_asc =
                                                     !self.panes[pane_idx].sort_asc;
@@ -3972,12 +3932,12 @@ impl AgyFilesApp {
                                         };
                                         let r = ui.add_sized(
                                             [ui.available_width(), 18.0],
-                                            egui::SelectableLabel::new(
-                                                sb == SortBy::Modified,
+                                            egui::Button::new(
                                                 RichText::new(lbl).strong().small(),
-                                            ),
+                                            )
+                                            .selected(sb == SortBy::Modified),
                                         );
-                                        if r.double_clicked() {
+                                        if r.clicked() {
                                             if sb == SortBy::Modified {
                                                 self.panes[pane_idx].sort_asc =
                                                     !self.panes[pane_idx].sort_asc;
@@ -3997,26 +3957,6 @@ impl AgyFilesApp {
                         });
                     });
 
-                header_resp.response.context_menu(|ui| {
-                    ui.label(RichText::new("Visible Columns").strong().small());
-                    ui.separator();
-                    let mut changed = false;
-                    changed |= ui
-                        .checkbox(&mut self.config.show_col_perms, "Permissions")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.config.show_col_type, "Type")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.config.show_col_size, "Size")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.config.show_col_modified, "Modified")
-                        .changed();
-                    if changed {
-                        self.config.save();
-                    }
-                });
                 ui.add_space(2.0);
 
                 let list = self.panes[pane_idx].filtered_entries();
@@ -4375,6 +4315,12 @@ impl AgyFilesApp {
                                 if entry.is_dir && ui.button("Open in New Tab").clicked() {
                                     let sh = self.config.show_hidden;
                                     self.panes[pane_idx].open_tab(entry.path.clone(), sh);
+                                    ui.close_menu();
+                                }
+                                if ui.button("📋 Copy Path").clicked() {
+                                    let p = entry.path.to_string_lossy().to_string();
+                                    ui.ctx().copy_text(p.clone());
+                                    self.status_msg = format!("Copied path: {}", p);
                                     ui.close_menu();
                                 }
                                 let lower_name = entry.name.to_lowercase();
@@ -6088,7 +6034,7 @@ fn table_cell(
     layout: egui::Layout,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::empty());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
     add_contents(&mut child);
@@ -6114,6 +6060,65 @@ fn col_resize_handle(ui: &mut egui::Ui, _id: &str, width: &mut f32, min_w: f32, 
     );
 }
 
+/// Apply a clean, modern KDE Breeze-inspired dark or light egui theme.
+pub fn apply_modern_theme(ctx: &egui::Context, dark: bool) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 5.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.window_margin = egui::Margin::same(10);
+    style.spacing.indent = 16.0;
+    style.visuals.striped = true;
+
+    let mut visuals = if dark {
+        let mut v = egui::Visuals::dark();
+        // Exact KDE Dolphin Breeze Dark palette
+        v.panel_fill = Color32::from_rgb(35, 38, 41);       // #232629
+        v.window_fill = Color32::from_rgb(35, 38, 41);      // #232629
+        v.extreme_bg_color = Color32::from_rgb(27, 30, 32); // #1b1e20
+        v.faint_bg_color = Color32::from_rgb(32, 36, 40);   // #202428
+        v.selection.bg_fill = Color32::from_rgb(29, 77, 107);
+        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(61, 174, 233));
+        v.hyperlink_color = Color32::from_rgb(61, 174, 233);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(48, 54, 62));
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(225, 230, 236));
+        v.widgets.inactive.bg_fill = Color32::from_rgb(34, 38, 44);
+        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        v.widgets.inactive.bg_stroke = Stroke::NONE;
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(220, 225, 232));
+        v.widgets.hovered.bg_fill = Color32::from_rgb(52, 60, 70);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(61, 174, 233));
+        v.widgets.active.bg_fill = Color32::from_rgb(41, 128, 185);
+        v
+    } else {
+        let mut v = egui::Visuals::light();
+        // Crisp KDE Breeze Light (Dolphin-inspired)
+        v.panel_fill = Color32::from_rgb(239, 241, 244);
+        v.window_fill = Color32::from_rgb(255, 255, 255);
+        v.extreme_bg_color = Color32::from_rgb(255, 255, 255);
+        v.faint_bg_color = Color32::from_rgb(245, 247, 250);
+        v.selection.bg_fill = Color32::from_rgb(61, 174, 233);
+        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(41, 128, 185));
+        v.hyperlink_color = Color32::from_rgb(41, 128, 185);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(214, 220, 226));
+        v.widgets.inactive.bg_fill = Color32::from_rgb(248, 249, 251);
+        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(242, 244, 247);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(214, 220, 226));
+        v.widgets.hovered.bg_fill = Color32::from_rgb(225, 240, 250);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(61, 174, 233));
+        v.widgets.active.bg_fill = Color32::from_rgb(61, 174, 233);
+        v
+    };
+
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.open.corner_radius = egui::CornerRadius::same(6);
+    style.visuals = visuals;
+    ctx.set_style(style);
+}
+
 fn file_visual_style(is_dir: bool, ext: &str, config: &AppConfig) -> (&'static str, Color32, String) {
     if is_dir {
         return ("📁", Color32::from_rgb(61, 174, 233), "DIR".into());
@@ -6131,11 +6136,27 @@ fn file_visual_style(is_dir: bool, ext: &str, config: &AppConfig) -> (&'static s
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => {
             ("🖼", Color32::from_rgb(236, 112, 99), ext.to_uppercase())
         }
-        "pdf" | "md" | "tex" | "bib" | "txt" | "csv" | "tsv" | "docx" => {
-            ("📄", Color32::from_rgb(93, 173, 226), ext.to_uppercase())
+        "mp4" | "mkv" | "avi" | "mov" | "webm" => {
+            ("🎬", Color32::from_rgb(175, 122, 197), ext.to_uppercase())
+        }
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" => {
+            ("🎵", Color32::from_rgb(72, 201, 176), ext.to_uppercase())
+        }
+        "pdf" => ("📕", Color32::from_rgb(231, 76, 60), "PDF".into()),
+        "tex" | "bib" | "sty" | "cls" => {
+            ("📐", Color32::from_rgb(88, 214, 141), ext.to_uppercase())
+        }
+        "csv" | "tsv" | "xlsx" | "ods" => {
+            ("📊", Color32::from_rgb(39, 174, 96), ext.to_uppercase())
+        }
+        "md" | "txt" | "toml" | "yaml" | "yml" | "json" | "ini" | "conf" | "docx" => {
+            ("📝", Color32::from_rgb(93, 173, 226), ext.to_uppercase())
         }
         "zip" | "tar" | "gz" | "xz" | "7z" | "bz2" => {
             ("📦", Color32::from_rgb(235, 152, 78), ext.to_uppercase())
+        }
+        "appimage" | "deb" | "rpm" | "exe" | "so" => {
+            ("⚡", Color32::from_rgb(243, 156, 18), ext.to_uppercase())
         }
         "" => ("📄", Color32::from_rgb(166, 172, 175), "FILE".into()),
         _ => ("📄", Color32::from_rgb(166, 172, 175), ext.to_uppercase()),
@@ -6158,8 +6179,9 @@ mod focus_tests {
         let mut app = AgyFilesApp::new(Some(std::env::temp_dir()));
         assert_eq!(app.focus_area, FocusArea::Pane(0));
 
-        // Single pane, non-editable preview -> cycles Pane(0) -> Sidebar -> Pane(0)
+        // Single pane, preview hidden -> cycles Pane(0) -> Sidebar -> Pane(0)
         app.dual_pane = false;
+        app.config.show_preview = false;
         app.preview_content = PreviewContent::Empty;
         app.cycle_focus(true);
         assert_eq!(app.focus_area, FocusArea::Sidebar);
