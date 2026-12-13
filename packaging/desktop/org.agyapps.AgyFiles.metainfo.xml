@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.agyapps.AgyFiles</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>AgyFiles</name>
+  <developer id="org.agyapps">
+    <name>AgyApps</name>
+  </developer>
+  <summary>Fast KDE-styled dual-pane file explorer with terminal and Quick Look</summary>
+  <description>
+    <p>
+      AgyFiles combines a persistent Rust file-operations engine with a native KDE Plasma 6 Breeze Qt6 interface
+      (and an optional lightweight Rust egui fallback).
+    </p>
+    <ul>
+      <li>Breadcrumb URL navigator with Details, Compact, Icon Grid, and Miller Columns views.</li>
+      <li>Embedded interactive PTY terminal (F4) and Space Quick Look for images, PDFs, Markdown, code, and molecules.</li>
+      <li>Virtual archive folder browsing (.zip, .tar.gz), dual-pane directory comparison, bulk rename, and smart clean.</li>
+      <li>Persistent Rust worker supporting undo/redo, async task queue, Git status badges, and remote/VPN mounts.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">org.agyapps.AgyFiles.desktop</launchable>
+  <url type="homepage">https://github.com/agyapps/agyfiles</url>
+  <provides>
+    <binary>agyfiles</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-12">
+      <description>
+        <p>Initial cross-OS release featuring persistent Rust JSON-RPC worker, Dolphin-grade views, embedded PTY terminal, Quick Look, and virtual archive browsing.</p>
+      </description>
+    </release>
+  </releases>
+</component>

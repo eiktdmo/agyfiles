@@ -1,0 +1,180 @@
+name: CI & Cross-OS Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux System Dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgl1-mesa-dev libxkbcommon-dev libwayland-dev \
+            libegl1 desktop-file-utils appstream
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Check, Test & Release Build (Rust)
+        run: |
+          cargo check --all-targets
+          cargo test
+          cargo build --release
+
+      - name: Run Qt6 UI Smoke Tests (Offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          uv venv --python 3.12 .venv-ci
+          uv pip install --python .venv-ci/bin/python PyQt6 || uv pip install --python .venv-ci/Scripts/python.exe PyQt6
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            .venv-ci/Scripts/python.exe qt_ui/test_agyfiles_qt.py
+          else
+            .venv-ci/bin/python qt_ui/test_agyfiles_qt.py
+          fi
+        shell: bash
+
+      - name: Validate Packaging Metadata & Scripts (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bash -n install.sh packaging/build-deb.sh packaging/build-appimage.sh packaging/build-rpm.sh packaging/macos/build-dmg.sh
+          desktop-file-validate packaging/desktop/org.agyapps.AgyFiles.desktop
+          appstreamcli validate --no-net packaging/desktop/org.agyapps.AgyFiles.metainfo.xml
+          python3 -c "import xml.etree.ElementTree as ET; ET.parse('packaging/windows/AppxManifest.xml'); ET.parse('packaging/desktop/org.agyapps.AgyFiles.metainfo.xml')"
+          python3 -c "import yaml; yaml.safe_load(open('packaging/flatpak/org.agyapps.AgyFiles.yaml')); yaml.safe_load(open('packaging/windows/agyfiles.winget.yaml'))"
+
+  package-linux:
+    name: Package Linux (.deb + AppImage + .rpm)
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Install Linux Packaging Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev rpm desktop-file-utils appstream
+          (sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true)
+
+      - name: Build Release Binary
+        run: cargo build --release
+
+      - name: Build .deb & .rpm Packages
+        run: |
+          mkdir -p dist
+          bash packaging/build-deb.sh --skip-build --out-dir dist
+          bash packaging/build-rpm.sh --skip-build --out-dir dist
+
+      - name: Build Universal AppImage (with uv + PyQt6)
+        run: |
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL=/tmp/appimagetool BUNDLE_UV_QT=1 bash packaging/build-appimage.sh --skip-build --out-dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  package-macos:
+    name: Package macOS (universal2 .dmg)
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build Universal2 .app & .dmg
+        run: |
+          mkdir -p dist
+          bash packaging/macos/build-dmg.sh --out-dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*.dmg
+
+  package-windows:
+    name: Package Windows (Inno Setup + MSIX Stage)
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build Release Binary & Stage uv Python Runtime
+        run: |
+          cargo build --release
+          uv venv --python 3.12 dist/win-python-env
+          uv pip install --python dist/win-python-env/Scripts/python.exe PyQt6
+
+      - name: Build Inno Setup Installer
+        shell: cmd
+        run: |
+          iscc packaging\windows\agyfiles.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*.exe
+
+  release:
+    name: Publish GitHub Release
+    needs: [package-linux, package-macos, package-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

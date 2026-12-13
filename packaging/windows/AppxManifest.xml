@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity
+    Name="AgyApps.AgyFiles"
+    Publisher="CN=AgyApps"
+    Version="0.1.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>AgyFiles</DisplayName>
+    <PublisherDisplayName>AgyApps</PublisherDisplayName>
+    <Logo>assets\icon-256.png</Logo>
+    <Description>Fast KDE-styled dual-pane file explorer with embedded PTY terminal, Quick Look, and virtual archive browsing</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="AgyFiles"
+      Executable="bin\agyfiles.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="AgyFiles"
+        Description="Fast dual-pane file explorer with embedded PTY terminal, Quick Look, and virtual archive browsing"
+        BackgroundColor="transparent"
+        Square150x150Logo="assets\icon-256.png"
+        Square44x44Logo="assets\icon-64.png">
+        <uap:DefaultTile ShortName="AgyFiles" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

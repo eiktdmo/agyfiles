@@ -263,8 +263,8 @@ pub fn disconnect_vpn(entry: &VpnEntry) -> Result<String, String> {
         let pat = entry.process_match.trim();
         let ok_direct = Command::new("pkill")
             .args(["-SIGINT", "-f", pat])
-            .status()
-            .map(|s| s.success())
+            .output()
+            .map(|o| o.status.success())
             .unwrap_or(false);
         if ok_direct {
             return Ok(format!("Disconnected VPN '{}'", entry.name));
@@ -343,7 +343,7 @@ pub fn ensure_vpn_connected(vpn_spec: &str) -> Result<(), String> {
         return Ok(());
     }
     if spec.eq_ignore_ascii_case("tailscale") {
-        let _ = Command::new("tailscale").arg("up").status();
+        let _ = Command::new("tailscale").arg("up").output();
         return Ok(());
     }
     // If it contains spaces, treat as a custom shell pre-connect command (e.g. openconnect / wg-quick)

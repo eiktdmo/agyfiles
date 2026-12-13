@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=AgyFiles
+GenericName=Dual-Pane File Manager
+Comment=Fast KDE-styled dual-pane file explorer with embedded terminal, Quick Look, and virtual archive browsing
+Exec=agyfiles %u
+Icon=org.agyapps.AgyFiles
+Terminal=false
+Categories=System;FileManager;FileTools;Qt;
+MimeType=inode/directory;
+Keywords=files;explorer;dolphin;terminal;archives;sync;rename;
+StartupNotify=false
+StartupWMClass=agyfiles

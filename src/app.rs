@@ -999,18 +999,15 @@ impl AgyFilesApp {
             }
             FocusArea::Preview => {
                 self.console.focused = false;
-                if let PreviewContent::Text {
-                    content,
-                    truncated: false,
-                    ..
-                } = &self.preview_content
-                {
-                    if !self.editing_inline {
-                        self.inline_edit_buf = content.clone();
-                        self.editing_inline = true;
+                if self.is_preview_editable() {
+                    if let PreviewContent::Text { content, .. } = &self.preview_content {
+                        if !self.editing_inline {
+                            self.inline_edit_buf = content.clone();
+                            self.editing_inline = true;
+                        }
+                        self.focus_preview_editor = true;
+                        self.status_msg = "Focus: Preview Quick Edit (Ctrl+Tab to leave)".into();
                     }
-                    self.focus_preview_editor = true;
-                    self.status_msg = "Focus: Preview Quick Edit (Ctrl+Tab to leave)".into();
                 }
             }
             FocusArea::Console => {
@@ -2035,19 +2032,17 @@ impl AgyFilesApp {
         egui::TopBottomPanel::top("top_toolbar")
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
+                let pane_idx = self.active_pane;
+                // Row 1: Navigation + clipped/scrollable breadcrumb/path bar + Settings/Theme
                 ui.horizontal(|ui| {
-                    let pane_idx = self.active_pane;
+                    use crate::breeze_icons::{breeze_tool_btn, BreezeIcon};
                     let can_back = !self.panes[pane_idx].back_stack.is_empty();
                     let can_fwd = !self.panes[pane_idx].forward_stack.is_empty();
 
-                    if ui
-                        .add_enabled(can_back, egui::Button::new("◀"))
-                        .on_hover_text("Back")
-                        .clicked()
-                    {
+                    if ui.add_enabled_ui(can_back, |ui| breeze_tool_btn(ui, BreezeIcon::Back, None, false, "Back")).inner.clicked() {
                         if let Some(prev) = self.panes[pane_idx].back_stack.pop() {
                             let cur = self.panes[pane_idx].current_dir.clone();
                             self.panes[pane_idx].forward_stack.push(cur);
@@ -2057,11 +2052,7 @@ impl AgyFilesApp {
                             self.console.sync_dir(&prev);
                         }
                     }
-                    if ui
-                        .add_enabled(can_fwd, egui::Button::new("▶"))
-                        .on_hover_text("Forward")
-                        .clicked()
-                    {
+                    if ui.add_enabled_ui(can_fwd, |ui| breeze_tool_btn(ui, BreezeIcon::Forward, None, false, "Forward")).inner.clicked() {
                         if let Some(next) = self.panes[pane_idx].forward_stack.pop() {
                             let cur = self.panes[pane_idx].current_dir.clone();
                             self.panes[pane_idx].back_stack.push(cur);
@@ -2071,51 +2062,156 @@ impl AgyFilesApp {
                             self.console.sync_dir(&next);
                         }
                     }
-                    if ui.button("▲").on_hover_text("Parent Folder (←)").clicked() {
+                    if breeze_tool_btn(ui, BreezeIcon::Up, None, false, "Parent Folder (←)").clicked() {
                         if let Some(parent) =
                             self.panes[pane_idx].current_dir.parent().map(|p| p.to_path_buf())
                         {
                             self.navigate_pane(pane_idx, parent);
                         }
                     }
-                    if ui.button("⟳").on_hover_text("Refresh (F5)").clicked() {
+                    if breeze_tool_btn(ui, BreezeIcon::Refresh, None, false, "Refresh (F5)").clicked() {
                         self.reload_all_panes();
                     }
+                    if breeze_tool_btn(ui, BreezeIcon::FolderOpen, None, false, "Open Folder…").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.navigate_pane(pane_idx, dir);
+                        }
+                    }
+                    ui.separator();
 
+                    // Reserve space on the right for Settings + Theme so breadcrumbs never overlap them
+                    let right_reserve = 128.0;
+                    let path_width = (ui.available_width() - right_reserve).max(160.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(path_width, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if self.editing_path {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.path_input)
+                                        .desired_width((path_width - 36.0).max(120.0)),
+                                );
+                                if resp.has_focus() {
+                                    self.text_input_focused = true;
+                                }
+                                if self.focus_path_bar {
+                                    resp.request_focus();
+                                    self.focus_path_bar = false;
+                                }
+                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    self.editing_path = false;
+                                } else if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    let p = PathBuf::from(self.path_input.trim());
+                                    if p.is_dir() {
+                                        self.navigate_pane(pane_idx, p);
+                                    } else {
+                                        self.status_msg = format!("Not a directory: {}", p.display());
+                                        self.editing_path = false;
+                                    }
+                                }
+                                if ui.button("✕").clicked() {
+                                    self.editing_path = false;
+                                }
+                            } else {
+                                let cur_dir = self.panes[pane_idx].current_dir.clone();
+                                let comps: Vec<String> = cur_dir
+                                    .components()
+                                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                                    .collect();
+                                let (elided, start_idx) = visible_breadcrumb_range(comps.len(), 6);
+                                let mut nav_target = None;
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("breadcrumb_scroll")
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                    )
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let mut acc = PathBuf::new();
+                                            for (idx, comp) in comps.iter().enumerate() {
+                                                acc.push(comp);
+                                                if elided && idx > 0 && idx < start_idx {
+                                                    if idx == 1 {
+                                                        ui.label(RichText::new("…").weak())
+                                                            .on_hover_text(cur_dir.display().to_string());
+                                                        ui.label(RichText::new("›").weak());
+                                                    }
+                                                    continue;
+                                                }
+                                                let label = if comp == "/" { "/" } else { comp.as_str() };
+                                                let is_last = idx + 1 == comps.len();
+                                                let text = if is_last {
+                                                    RichText::new(label).strong()
+                                                } else {
+                                                    RichText::new(label)
+                                                };
+                                                if ui.selectable_label(is_last, text).clicked() {
+                                                    nav_target = Some(acc.clone());
+                                                }
+                                                if !is_last && comp != "/" {
+                                                    ui.label(RichText::new("›").weak());
+                                                }
+                                            }
+                                            if ui.small_button("✎").on_hover_text("Edit path").clicked() {
+                                                self.path_input = cur_dir.display().to_string();
+                                                self.editing_path = true;
+                                                self.focus_path_bar = true;
+                                            }
+                                        });
+                                    });
+                                if let Some(t) = nav_target {
+                                    self.navigate_pane(pane_idx, t);
+                                }
+                            }
+                        },
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let theme_icon = match self.config.theme {
+                            ThemeMode::Dark => BreezeIcon::Sun,
+                            ThemeMode::Light => BreezeIcon::Moon,
+                        };
+                        if breeze_tool_btn(ui, theme_icon, None, false, "Toggle Dark/Light Theme").clicked() {
+                            self.config.theme.toggle();
+                            self.config.save();
+                        }
+
+                        let settings_active = self.view == ActiveView::Settings;
+                        if breeze_tool_btn(ui, BreezeIcon::Settings, Some("Settings"), settings_active, "Settings").clicked() {
+                            self.view = if settings_active {
+                                ActiveView::Explorer
+                            } else {
+                                ActiveView::Settings
+                            };
+                        }
+                    });
+                });
+
+                ui.add_space(3.0);
+
+                // Row 2: Responsive wrapping KDE Breeze action ribbon (zero emojis, never overlaps)
+                ui.horizontal_wrapped(|ui| {
+                    use crate::breeze_icons::{breeze_tool_btn, BreezeIcon};
                     if self.config.show_toolbar_view_modes {
-                        ui.separator();
-                        if ui
-                            .selectable_label(self.config.view_mode == ViewMode::Details, "☰")
-                            .on_hover_text("Details Table View")
-                            .clicked()
-                        {
+                        if breeze_tool_btn(ui, BreezeIcon::ViewDetails, None, self.config.view_mode == ViewMode::Details, "Details Table View").clicked() {
                             self.config.view_mode = ViewMode::Details;
                             self.config.save();
                         }
-                        if ui
-                            .selectable_label(self.config.view_mode == ViewMode::Icons, "▦")
-                            .on_hover_text("Icons Grid View")
-                            .clicked()
-                        {
+                        if breeze_tool_btn(ui, BreezeIcon::ViewGrid, None, self.config.view_mode == ViewMode::Icons, "Icons Grid View").clicked() {
                             self.config.view_mode = ViewMode::Icons;
                             self.config.save();
                         }
-                        if ui
-                            .selectable_label(self.config.view_mode == ViewMode::Compact, "▤")
-                            .on_hover_text("Compact List View")
-                            .clicked()
-                        {
+                        if breeze_tool_btn(ui, BreezeIcon::ViewCompact, None, self.config.view_mode == ViewMode::Compact, "Compact List View").clicked() {
                             self.config.view_mode = ViewMode::Compact;
                             self.config.save();
                         }
+                        ui.separator();
                     }
 
                     if self.config.show_toolbar_split {
-                        if ui
-                            .selectable_label(self.dual_pane, "◫")
-                            .on_hover_text("Split Pane (F3 / Ctrl+X 3)")
-                            .clicked()
-                        {
+                        if breeze_tool_btn(ui, BreezeIcon::Split, Some("Split"), self.dual_pane, "Toggle Dual Pane (F3 / Ctrl+X 3)").clicked() {
                             self.dual_pane = !self.dual_pane;
                             if self.dual_pane {
                                 let cur = self.panes[0].current_dir.clone();
@@ -2128,21 +2224,13 @@ impl AgyFilesApp {
                         }
                     }
                     if self.config.show_toolbar_preview {
-                        if ui
-                            .selectable_label(self.config.show_preview, "◨")
-                            .on_hover_text("Toggle Preview (F11)")
-                            .clicked()
-                        {
+                        if breeze_tool_btn(ui, BreezeIcon::Preview, Some("Preview"), self.config.show_preview, "Toggle Preview (F11)").clicked() {
                             self.config.show_preview = !self.config.show_preview;
                             self.config.save();
                         }
                     }
                     if self.config.show_toolbar_console {
-                        if ui
-                            .selectable_label(self.config.show_console, "⌨")
-                            .on_hover_text("Toggle Console (F4)")
-                            .clicked()
-                        {
+                        if breeze_tool_btn(ui, BreezeIcon::Console, Some("Console"), self.config.show_console, "Toggle Synced Console (F4)").clicked() {
                             self.config.show_console = !self.config.show_console;
                             if self.config.show_console {
                                 let dir = self.active().current_dir.clone();
@@ -2155,11 +2243,7 @@ impl AgyFilesApp {
                         }
                     }
                     if self.config.show_toolbar_hidden {
-                        if ui
-                            .selectable_label(self.config.show_hidden, "👁")
-                            .on_hover_text("Toggle Hidden Files (Ctrl+H)")
-                            .clicked()
-                        {
+                        if breeze_tool_btn(ui, BreezeIcon::Hidden, Some("Hidden"), self.config.show_hidden, "Toggle Hidden Files (Ctrl+H)").clicked() {
                             self.config.show_hidden = !self.config.show_hidden;
                             self.config.save();
                             self.reload_all_panes();
@@ -2168,193 +2252,40 @@ impl AgyFilesApp {
 
                     ui.separator();
 
-                    // Breadcrumb / editable path bar
-                    if self.editing_path {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.path_input).desired_width(320.0),
-                        );
-                        if resp.has_focus() {
-                            self.text_input_focused = true;
-                        }
-                        if self.focus_path_bar {
-                            resp.request_focus();
-                            self.focus_path_bar = false;
-                        }
-                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.editing_path = false;
-                        } else if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            let p = PathBuf::from(self.path_input.trim());
-                            if p.is_dir() {
-                                self.navigate_pane(pane_idx, p);
-                            } else {
-                                self.status_msg = format!("Not a directory: {}", p.display());
-                                self.editing_path = false;
-                            }
-                        }
-                        if ui.button("✕").clicked() {
-                            self.editing_path = false;
-                        }
-                    } else {
-                        let cur_dir = self.panes[pane_idx].current_dir.clone();
-                        let mut acc = PathBuf::new();
-                        let comps: Vec<String> = cur_dir
-                            .components()
-                            .map(|c| c.as_os_str().to_string_lossy().to_string())
-                            .collect();
-                        let mut nav_target = None;
-                        for (idx, comp) in comps.iter().enumerate() {
-                            acc.push(comp);
-                            let label = if comp == "/" { "/" } else { comp.as_str() };
-                            let is_last = idx + 1 == comps.len();
-                            let text = if is_last {
-                                RichText::new(label).strong()
-                            } else {
-                                RichText::new(label)
-                            };
-                            if ui.selectable_label(is_last, text).clicked() {
-                                nav_target = Some(acc.clone());
-                            }
-                            if !is_last && comp != "/" {
-                                ui.label(RichText::new("›").weak());
-                            }
-                        }
-                        if let Some(t) = nav_target {
-                            self.navigate_pane(pane_idx, t);
-                        }
-                        if ui.small_button("✎").on_hover_text("Edit path").clicked() {
-                            self.path_input = cur_dir.display().to_string();
-                            self.editing_path = true;
-                            self.focus_path_bar = true;
+                    if breeze_tool_btn(ui, BreezeIcon::Jump, Some("Jump"), false, "Quick-Jump to recent / zoxide folder (Ctrl+J)").clicked() {
+                        self.open_quick_jump();
+                    }
+                    if breeze_tool_btn(ui, BreezeIcon::Sizes, Some("Sizes"), false, "Compute subfolder sizes (Alt+Shift+S)").clicked() {
+                        let idx = self.active_pane;
+                        self.trigger_dir_sizes(idx, ctx);
+                    }
+                    if breeze_tool_btn(ui, BreezeIcon::Clean, Some("Clean"), false, "Smart Clean clutter & empty folders").clicked() {
+                        self.trigger_smart_clean(ctx);
+                    }
+                    if self.dual_pane
+                        && breeze_tool_btn(ui, BreezeIcon::Compare, Some("Compare"), self.compare_mode, "Compare Left & Right panes (Alt+Shift+C)").clicked()
+                    {
+                        self.compare_mode = !self.compare_mode;
+                        self.recompute_compare();
+                    }
+                    if breeze_tool_btn(ui, BreezeIcon::Search, Some("AgyDesk"), false, "Launch AgyDesk in active folder (Ctrl+G)").clicked() {
+                        let dir = self.active().current_dir.clone();
+                        match launch_in_dir(&self.config.glint_cmd, &dir) {
+                            Ok(m) | Err(m) => self.status_msg = m,
                         }
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let theme_icon = match self.config.theme {
-                            ThemeMode::Dark => "☀",
-                            ThemeMode::Light => "🌙",
-                        };
-                        if ui
-                            .button(theme_icon)
-                            .on_hover_text("Toggle Dark/Light Theme")
-                            .clicked()
-                        {
-                            self.config.theme = match self.config.theme {
-                                ThemeMode::Dark => ThemeMode::Light,
-                                ThemeMode::Light => ThemeMode::Dark,
-                            };
-                            self.config.save();
+                    if breeze_tool_btn(ui, BreezeIcon::Editor, Some("Agemacs"), false, "Open selected/folder in agemacs (Ctrl+E)").clicked() {
+                        let target = self
+                            .active()
+                            .selected_primary()
+                            .unwrap_or_else(|| self.active().current_dir.clone());
+                        match open_in_command(&self.config.editor_cmd, &target) {
+                            Ok(m) | Err(m) => self.status_msg = m,
                         }
-
-                        let settings_active = self.view == ActiveView::Settings;
-                        if ui.selectable_label(settings_active, "⚙ Settings").clicked() {
-                            self.view = if settings_active {
-                                ActiveView::Explorer
-                            } else {
-                                ActiveView::Settings
-                            };
-                        }
-
-                        if ui
-                            .selectable_label(self.config.show_console, "⌨ Console")
-                            .on_hover_text("Toggle synced console (F4)")
-                            .clicked()
-                        {
-                            self.config.show_console = !self.config.show_console;
-                            self.config.save();
-                        }
-
-                        if ui
-                            .selectable_label(self.config.show_preview, "👁 Preview")
-                            .on_hover_text("Toggle preview (F11) | Ctrl+←/→ to resize")
-                            .clicked()
-                        {
-                            self.config.show_preview = !self.config.show_preview;
-                            self.config.save();
-                        }
-
-                        if ui
-                            .selectable_label(self.dual_pane, "◫ Split")
-                            .on_hover_text("Toggle Dual Pane (F3)")
-                            .clicked()
-                        {
-                            self.dual_pane = !self.dual_pane;
-                            if self.dual_pane {
-                                let cur = self.panes[0].current_dir.clone();
-                                let sh = self.config.show_hidden;
-                                self.panes[1] = PaneState::new(cur, sh);
-                            } else {
-                                self.active_pane = 0;
-                                self.focus_area = FocusArea::Pane(0);
-                            }
-                        }
-
-                        if ui
-                            .button("ℹ About")
-                            .on_hover_text("About AgyFiles")
-                            .clicked()
-                        {
-                            self.show_about_modal = true;
-                        }
-                        if ui
-                            .button("🧹 Clean")
-                            .on_hover_text("Smart Clean clutter & empty folders")
-                            .clicked()
-                        {
-                            self.trigger_smart_clean(ctx);
-                        }
-
-                        if ui
-                            .button("⚡ Jump")
-                            .on_hover_text("Quick-Jump to recent / zoxide folder (Ctrl+J)")
-                            .clicked()
-                        {
-                            self.open_quick_jump();
-                        }
-
-                        if ui
-                            .button("📊 Sizes")
-                            .on_hover_text("Compute subfolder sizes (Alt+Shift+S)")
-                            .clicked()
-                        {
-                            let idx = self.active_pane;
-                            self.trigger_dir_sizes(idx, ctx);
-                        }
-
-                        if self.dual_pane
-                            && ui
-                                .selectable_label(self.compare_mode, "⇄ Compare")
-                                .on_hover_text("Compare Left & Right panes (Alt+Shift+C)")
-                                .clicked()
-                        {
-                            self.compare_mode = !self.compare_mode;
-                            self.recompute_compare();
-                        }
-
-                        if ui
-                            .button("🔍 AgyDesk")
-                            .on_hover_text("Launch AgyDesk in active folder (Ctrl+G)")
-                            .clicked()
-                        {
-                            let dir = self.active().current_dir.clone();
-                            match launch_in_dir(&self.config.glint_cmd, &dir) {
-                                Ok(m) | Err(m) => self.status_msg = m,
-                            }
-                        }
-
-                        if ui
-                            .button("📝 Agemacs")
-                            .on_hover_text("Open selected/folder in agemacs (Ctrl+E)")
-                            .clicked()
-                        {
-                            let target = self
-                                .active()
-                                .selected_primary()
-                                .unwrap_or_else(|| self.active().current_dir.clone());
-                            match open_in_command(&self.config.editor_cmd, &target) {
-                                Ok(m) | Err(m) => self.status_msg = m,
-                            }
-                        }
-                    });
+                    }
+                    if breeze_tool_btn(ui, BreezeIcon::Info, Some("About"), false, "About AgyFiles").clicked() {
+                        self.show_about_modal = true;
+                    }
                 });
             });
     }
@@ -3357,9 +3288,9 @@ impl AgyFilesApp {
 
         let pane_frame = egui::Frame::group(ui.style())
             .fill(fill_col)
-            .stroke(Stroke::new(if is_active { 2.5 } else { 1.0 }, border_col))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(8))
+            .stroke(Stroke::new(1.0, border_col))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
                 // Row 1: Pane label + Filter
                 ui.horizontal_wrapped(|ui| {
@@ -4057,19 +3988,13 @@ impl AgyFilesApp {
 
                             let row_font = 13.5 * self.ui_font_scale;
                             let meta_font = 11.5 * self.ui_font_scale;
-                            let pill_bg = Color32::from_rgba_unmultiplied(
-                                accent.r(),
-                                accent.g(),
-                                accent.b(),
-                                if is_sel { 70 } else { 32 },
-                            );
 
                             let frame_resp = egui::Frame::NONE
                                 .fill(row_bg)
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, 5))
+                                .corner_radius(egui::CornerRadius::same(3))
+                                .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, 4))
                                 .show(ui, |ui| {
-                                    let row_h = row_font + 4.0;
+                                    let row_h = compute_row_height(row_font, self.ui_font_scale);
                                     let meta_col = if is_sel {
                                         Color32::from_rgb(230, 240, 250)
                                     } else {
@@ -4174,25 +4099,14 @@ impl AgyFilesApp {
                                                 row_h,
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    egui::Frame::NONE
-                                                        .fill(pill_bg)
-                                                        .corner_radius(egui::CornerRadius::same(4))
-                                                        .inner_margin(egui::Margin::symmetric(5, 1))
-                                                        .show(ui, |ui| {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(badge)
-                                                                        .size(meta_font * 0.9)
-                                                                        .strong()
-                                                                        .color(if is_sel {
-                                                                            Color32::WHITE
-                                                                        } else {
-                                                                            accent
-                                                                        }),
-                                                                )
-                                                                .truncate(),
-                                                            );
-                                                        });
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(badge)
+                                                                .size(meta_font * 0.9)
+                                                                .color(meta_col),
+                                                        )
+                                                        .truncate(),
+                                                    );
                                                 },
                                             );
                                         }
@@ -6027,6 +5941,10 @@ impl eframe::App for AgyFilesApp {
     }
 }
 
+pub fn compute_row_height(row_font: f32, ui_scale: f32) -> f32 {
+    (row_font * 1.55 + 4.0).max(24.0 * ui_scale)
+}
+
 fn table_cell(
     ui: &mut egui::Ui,
     width: f32,
@@ -6036,7 +5954,7 @@ fn table_cell(
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::empty());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
-    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child.set_clip_rect(rect.expand2(Vec2::new(0.0, 2.0)).intersect(ui.clip_rect()));
     add_contents(&mut child);
 }
 
@@ -6062,60 +5980,18 @@ fn col_resize_handle(ui: &mut egui::Ui, _id: &str, width: &mut f32, min_w: f32, 
 
 /// Apply a clean, modern KDE Breeze-inspired dark or light egui theme.
 pub fn apply_modern_theme(ctx: &egui::Context, dark: bool) {
+    let mode = if dark {
+        crate::kde_theme::ThemeMode::Dark
+    } else {
+        crate::kde_theme::ThemeMode::Light
+    };
+    crate::kde_theme::apply_breeze_style(ctx, mode);
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 5.0);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    style.spacing.window_margin = egui::Margin::same(10);
+    style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+    style.spacing.button_padding = Vec2::new(8.0, 4.0);
+    style.spacing.window_margin = egui::Margin::same(8);
     style.spacing.indent = 16.0;
     style.visuals.striped = true;
-
-    let mut visuals = if dark {
-        let mut v = egui::Visuals::dark();
-        // Exact KDE Dolphin Breeze Dark palette
-        v.panel_fill = Color32::from_rgb(35, 38, 41);       // #232629
-        v.window_fill = Color32::from_rgb(35, 38, 41);      // #232629
-        v.extreme_bg_color = Color32::from_rgb(27, 30, 32); // #1b1e20
-        v.faint_bg_color = Color32::from_rgb(32, 36, 40);   // #202428
-        v.selection.bg_fill = Color32::from_rgb(29, 77, 107);
-        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(61, 174, 233));
-        v.hyperlink_color = Color32::from_rgb(61, 174, 233);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(48, 54, 62));
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(225, 230, 236));
-        v.widgets.inactive.bg_fill = Color32::from_rgb(34, 38, 44);
-        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        v.widgets.inactive.bg_stroke = Stroke::NONE;
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(220, 225, 232));
-        v.widgets.hovered.bg_fill = Color32::from_rgb(52, 60, 70);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(61, 174, 233));
-        v.widgets.active.bg_fill = Color32::from_rgb(41, 128, 185);
-        v
-    } else {
-        let mut v = egui::Visuals::light();
-        // Crisp KDE Breeze Light (Dolphin-inspired)
-        v.panel_fill = Color32::from_rgb(239, 241, 244);
-        v.window_fill = Color32::from_rgb(255, 255, 255);
-        v.extreme_bg_color = Color32::from_rgb(255, 255, 255);
-        v.faint_bg_color = Color32::from_rgb(245, 247, 250);
-        v.selection.bg_fill = Color32::from_rgb(61, 174, 233);
-        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(41, 128, 185));
-        v.hyperlink_color = Color32::from_rgb(41, 128, 185);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(214, 220, 226));
-        v.widgets.inactive.bg_fill = Color32::from_rgb(248, 249, 251);
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(242, 244, 247);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(214, 220, 226));
-        v.widgets.hovered.bg_fill = Color32::from_rgb(225, 240, 250);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(61, 174, 233));
-        v.widgets.active.bg_fill = Color32::from_rgb(61, 174, 233);
-        v
-    };
-
-    visuals.window_corner_radius = egui::CornerRadius::same(10);
-    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.open.corner_radius = egui::CornerRadius::same(6);
-    style.visuals = visuals;
     ctx.set_style(style);
 }
 
@@ -6475,5 +6351,34 @@ fn key_to_name(key: egui::Key) -> String {
         egui::Key::Num8 => "8".into(),
         egui::Key::Num9 => "9".into(),
         other => format!("{:?}", other),
+    }
+}
+
+pub(crate) fn visible_breadcrumb_range(total: usize, max_visible: usize) -> (bool, usize) {
+    if total <= max_visible || max_visible < 2 {
+        (false, 0)
+    } else {
+        (true, total - (max_visible - 1))
+    }
+}
+
+#[cfg(test)]
+mod breadcrumb_tests {
+    use super::visible_breadcrumb_range;
+
+    #[test]
+    fn test_visible_breadcrumb_range() {
+        assert_eq!(visible_breadcrumb_range(4, 6), (false, 0));
+        assert_eq!(visible_breadcrumb_range(6, 6), (false, 0));
+        assert_eq!(visible_breadcrumb_range(9, 6), (true, 4));
+    }
+
+    #[test]
+    fn test_row_height_prevents_vertical_clipping() {
+        assert!(super::compute_row_height(13.5, 1.0) >= 24.0);
+        for scale in [0.8_f32, 1.0, 1.25, 1.5, 2.0] {
+            let font = 13.5 * scale;
+            assert!(super::compute_row_height(font, scale) >= font * 1.55);
+        }
     }
 }

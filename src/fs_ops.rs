@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, DateFormat};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,7 +53,13 @@ pub fn read_dir_entries(dir: &Path, show_hidden: bool) -> Result<Vec<FileEntry>,
             meta.as_ref().map(|m| m.len()).unwrap_or(0)
         };
         let modified = meta.as_ref().and_then(|m| m.modified().ok());
+        #[cfg(unix)]
         let mode = meta.as_ref().map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644);
+        #[cfg(not(unix))]
+        let mode = meta
+            .as_ref()
+            .map(|m| if m.permissions().readonly() { 0o444 } else { 0o644 })
+            .unwrap_or(0o644);
         let extension = if is_dir {
             String::new()
         } else {
@@ -505,6 +512,7 @@ pub fn format_perms(mode: u32) -> String {
         .collect()
 }
 
+#[cfg(unix)]
 pub fn toggle_executable(path: &Path) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|e| format!("Cannot read metadata: {}", e))?;
     let mut mode = meta.permissions().mode() & 0o777;
@@ -525,6 +533,12 @@ pub fn toggle_executable(path: &Path) -> Result<String, String> {
     ))
 }
 
+#[cfg(not(unix))]
+pub fn toggle_executable(_path: &Path) -> Result<String, String> {
+    Err("POSIX executable permissions are only supported on Unix".into())
+}
+
+#[cfg(unix)]
 pub fn set_permissions(path: &Path, mode: u32, recursive: bool) -> Result<String, String> {
     let clean = mode & 0o777;
     fs::set_permissions(path, fs::Permissions::from_mode(clean))
@@ -544,6 +558,11 @@ pub fn set_permissions(path: &Path, mode: u32, recursive: bool) -> Result<String
         }
     }
     Ok(format!("chmod {:03o} ({}) applied", clean, format_perms(clean)))
+}
+
+#[cfg(not(unix))]
+pub fn set_permissions(_path: &Path, _mode: u32, _recursive: bool) -> Result<String, String> {
+    Err("POSIX permissions are only supported on Unix".into())
 }
 
 pub fn format_modified(time: Option<SystemTime>, fmt: DateFormat) -> String {
@@ -623,8 +642,19 @@ pub fn create_symlink(target: &Path, link_dir: &Path, link_name: &str) -> Result
         return Err("Invalid link name".into());
     }
     let dest = link_dir.join(trimmed);
+    #[cfg(unix)]
     std::os::unix::fs::symlink(target, &dest)
         .map_err(|e| format!("Failed to create symlink: {}", e))?;
+    #[cfg(windows)]
+    {
+        if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, &dest)
+                .map_err(|e| format!("Failed to create symlink: {}", e))?;
+        } else {
+            std::os::windows::fs::symlink_file(target, &dest)
+                .map_err(|e| format!("Failed to create symlink: {}", e))?;
+        }
+    }
     Ok(dest)
 }
 

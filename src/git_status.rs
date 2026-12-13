@@ -27,7 +27,6 @@ impl GitFileState {
 
 #[derive(Debug, Clone)]
 pub struct GitDirInfo {
-    #[allow(dead_code)]
     pub repo_root: PathBuf,
     pub branch: String,
     pub statuses: HashMap<PathBuf, GitFileState>,

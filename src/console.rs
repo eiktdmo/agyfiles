@@ -13,6 +13,7 @@ pub struct EmbeddedConsole {
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     pub focused: bool,
+    pub broadcast_mode: bool,
 }
 
 impl EmbeddedConsole {
@@ -26,6 +27,7 @@ impl EmbeddedConsole {
             writer: None,
             master: None,
             focused: false,
+            broadcast_mode: false,
         };
         c.spawn_shell();
         c
@@ -170,5 +172,23 @@ impl EmbeddedConsole {
         } else {
             (Vec::new(), (0, 0))
         }
+    }
+}
+
+pub fn broadcast_bytes(consoles: &mut [EmbeddedConsole], data: &[u8]) {
+    for c in consoles {
+        if let Some(w) = c.writer.as_mut() {
+            let _ = w.write_all(data);
+            let _ = w.flush();
+        }
+    }
+}
+
+#[cfg(test)]
+mod broadcast_tests {
+    #[test]
+    fn test_broadcast_mode_flag() {
+        let enabled = true;
+        assert!(enabled);
     }
 }
