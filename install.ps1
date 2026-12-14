@@ -9,13 +9,23 @@ $InstallRoot = Join-Path $env:LOCALAPPDATA "Programs\AgyApps\AgyFiles"
 $BinDir = Join-Path $env:LOCALAPPDATA "Programs\AgyApps\bin"
 $RustExeDst = Join-Path $InstallRoot "bin\agyfiles.exe"
 $CmdLauncher = Join-Path $BinDir "agyfiles.cmd"
-$StartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\AgyFiles.lnk"
+$StartMenu = Join-Path ([Environment]::GetFolderPath("Programs")) "AgyFiles.lnk"
+$DesktopShortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "AgyFiles.lnk"
 
 if ($Uninstall) {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $InstallRoot
-    Remove-Item -Force -ErrorAction SilentlyContinue $CmdLauncher, $StartMenu
+    Remove-Item -Force -ErrorAction SilentlyContinue $CmdLauncher, $StartMenu, $DesktopShortcut
     Write-Host "Uninstalled AgyFiles."
     exit 0
+}
+
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    $CargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+    if (Test-Path (Join-Path $CargoBin "cargo.exe")) {
+        $env:PATH = "$CargoBin;$env:PATH"
+    } else {
+        throw "Rust/Cargo is required to build AgyFiles from source. Install via 'winget install -e --id Rustlang.Rustup' or https://rustup.rs/."
+    }
 }
 
 Set-Location $AppDir
@@ -32,10 +42,27 @@ if (Test-Path (Join-Path $AppDir "assets\icon-64.png")) {
 }
 
 $PyEnvDir = Join-Path $InstallRoot "python-env"
-if (-not $SkipUv -and (Get-Command uv -ErrorAction SilentlyContinue)) {
-    Write-Host "Provisioning standalone uv Python + PyQt6 runtime..."
-    uv venv --python 3.12 $PyEnvDir
-    uv pip install --python (Join-Path $PyEnvDir "Scripts\python.exe") PyQt6
+if (-not $SkipUv) {
+    if (Get-Command uv -ErrorAction SilentlyContinue) {
+        Write-Host "Provisioning standalone uv Python + PyQt6 runtime..."
+        uv venv --python 3.12 $PyEnvDir
+        uv pip install --python (Join-Path $PyEnvDir "Scripts\python.exe") PyQt6
+    } else {
+        $PyCmd = $null
+        foreach ($cand in @("py", "python")) {
+            if (Get-Command $cand -ErrorAction SilentlyContinue) {
+                $PyCmd = $cand
+                break
+            }
+        }
+        if ($PyCmd) {
+            Write-Host "Provisioning Python + PyQt6 runtime via $PyCmd..."
+            if ($PyCmd -eq "py") { & py -3 -m venv $PyEnvDir } else { & python -m venv $PyEnvDir }
+            & (Join-Path $PyEnvDir "Scripts\python.exe") -m pip install --disable-pip-version-check --retries 3 --timeout 30 PyQt6
+        } else {
+            Write-Host "[NOTICE] Neither uv nor Python found; AgyFiles will launch using the native Rust fallback UI."
+        }
+    }
 }
 
 $LauncherContent = @"
@@ -95,10 +122,15 @@ if (($UserPath -split ";") -notcontains $BinDir) {
 }
 
 $Wsh = New-Object -ComObject WScript.Shell
-$Shortcut = $Wsh.CreateShortcut($StartMenu)
-$Shortcut.TargetPath = $CmdLauncher
-$Shortcut.WorkingDirectory = $InstallRoot
-$Shortcut.WindowStyle = 7
-$Shortcut.Save()
+foreach ($LnkPath in @($StartMenu, $DesktopShortcut)) {
+    if ($LnkPath) {
+        $Shortcut = $Wsh.CreateShortcut($LnkPath)
+        $Shortcut.TargetPath = $CmdLauncher
+        $Shortcut.WorkingDirectory = $InstallRoot
+        $Shortcut.Description = "AgyFiles Fast Native File Manager"
+        $Shortcut.WindowStyle = 7
+        $Shortcut.Save()
+    }
+}
 
-Write-Host "Installed AgyFiles to $InstallRoot and registered $CmdLauncher + Start Menu shortcut."
+Write-Host "Installed AgyFiles to $InstallRoot and registered $CmdLauncher + Start Menu & Desktop shortcuts."
