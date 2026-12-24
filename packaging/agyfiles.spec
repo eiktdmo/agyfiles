@@ -3,7 +3,7 @@ Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Fast KDE-styled dual-pane file explorer with embedded terminal and Quick Look
 License:        MIT
-URL:            https://github.com/agyapps/agyfiles
+URL:            https://github.com/eiktdmo/agyfiles
 
 Requires:       mesa-libGL, libxkbcommon, libwayland-client
 Recommends:     python3, python3-pyqt6

@@ -32,11 +32,64 @@ pub struct GitDirInfo {
     pub statuses: HashMap<PathBuf, GitFileState>,
 }
 
-/// Safeguard: avoid running `git status` on slow SSHFS/FTP/GVFS network mounts.
+/// Safeguard: avoid running `git status` on slow SSHFS/FTP/GVFS/NFS/Lustre network mounts.
 pub fn is_remote_mount(dir: &Path) -> bool {
     let s = dir.to_string_lossy();
-    s.contains("/agyfiles_mounts/")
+    if dir.starts_with(crate::remote::mount_base_dir())
+        || s.contains("/agyfiles_mounts/")
         || (s.starts_with("/run/user/") && s.contains("/gvfs/"))
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+            return is_remote_mount_in_proc_mounts(dir, &mounts);
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_remote_mount_in_proc_mounts(dir: &Path, proc_mounts: &str) -> bool {
+    let mut best_len = 0usize;
+    let mut best_fstype = "";
+    for line in proc_mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let _dev = match parts.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        let raw_mp = match parts.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        let fstype = match parts.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        let mp = raw_mp.replace("\\040", " ");
+        let mp_path = Path::new(&mp);
+        if dir.starts_with(mp_path) && mp.len() >= best_len {
+            best_len = mp.len();
+            best_fstype = fstype;
+        }
+    }
+    matches!(
+        best_fstype,
+        "fuse.sshfs"
+            | "fuse.curlftpfs"
+            | "fuse.s3fs"
+            | "fuse.rclone"
+            | "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "lustre"
+            | "gpfs"
+            | "glusterfs"
+            | "ceph"
+    )
 }
 
 pub fn parse_porcelain(repo_root: &Path, output: &str) -> HashMap<PathBuf, GitFileState> {

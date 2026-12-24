@@ -404,8 +404,6 @@ class DirModel(QAbstractItemModel):
                 name = entry.name
                 if not show_hidden and name.startswith("."):
                     continue
-                if flt and flt not in name.lower():
-                    continue
                 try:
                     is_dir = entry.is_dir()
                     st = entry.stat()
@@ -440,13 +438,23 @@ class DirModel(QAbstractItemModel):
                     )
                 )
 
-        if flt and is_virtual_archive_path(raw_path):
-            items = [e for e in items if flt in e.name.lower()]
-
-        self.entries = items
+        self._all_entries = list(items)
+        if flt:
+            self.entries = [e for e in self._all_entries if flt in e.name.lower()]
+        else:
+            self.entries = list(self._all_entries)
         self._apply_sort()
         self.endResetModel()
         self._schedule_thumbs()
+
+    def set_filter_text(self, filter_text: str) -> None:
+        """Filter already-loaded directory entries in memory (zero disk I/O)."""
+        flt = filter_text.strip().lower()
+        base = getattr(self, "_all_entries", self.entries)
+        self.beginResetModel()
+        self.entries = [e for e in base if not flt or flt in e.name.lower()]
+        self._apply_sort()
+        self.endResetModel()
 
     def _apply_sort(self) -> None:
         reverse = self._sort_order == Qt.SortOrder.DescendingOrder
@@ -538,7 +546,9 @@ class DirModel(QAbstractItemModel):
             if col == 0:
                 return entry.name
             if col == 1:
-                return "—" if entry.is_dir else format_size(entry.size)
+                if entry.is_dir:
+                    return format_size(entry.size) if entry.size > 0 else "—"
+                return format_size(entry.size)
             if col == 2:
                 return entry.kind
             if col == 3:

@@ -59,8 +59,12 @@ class VpnCredentialsDialog(QDialog):
         self.ed_user = QLineEdit(default_user)
         self.ed_pass = QLineEdit()
         self.ed_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_sudo = QLineEdit()
+        self.ed_sudo.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_sudo.setPlaceholderText("Optional (if VPN uses sudo)")
         form.addRow("Username:", self.ed_user)
         form.addRow("Password / OTP:", self.ed_pass)
+        form.addRow("Sudo Password:", self.ed_sudo)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -71,6 +75,9 @@ class VpnCredentialsDialog(QDialog):
 
     def credentials(self) -> tuple[str, str]:
         return self.ed_user.text().strip(), self.ed_pass.text()
+
+    def sudo_password(self) -> str:
+        return self.ed_sudo.text()
 
 
 class SshAuthDialog(QDialog):

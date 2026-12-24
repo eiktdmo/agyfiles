@@ -343,6 +343,9 @@ class LfKeyFilter(QObject):
             self.win._cycle_focus(reverse=bool(mods & Qt.KeyboardModifier.ShiftModifier))
             return True
 
+        if self._in_text_input():
+            return False
+
         # Fast-path Ctrl+X 3 chord
         if self._pending_chord == "ctrl+x" and (text == "3" or key == Qt.Key.Key_3):
             self._pending_chord = ""
@@ -359,7 +362,7 @@ class LfKeyFilter(QObject):
         # Configurable chorded hotkey engine
         if hasattr(self.win, "_hotkey_engine") and hasattr(self.win, "dispatch_hotkey"):
             action = self.win._hotkey_engine.handle_event(
-                event, in_text_input=self._in_text_input()
+                event, in_text_input=False
             )
             if action is not None and self.win.dispatch_hotkey(action):
                 return True
@@ -368,9 +371,6 @@ class LfKeyFilter(QObject):
                     f"Chord: {self.win._hotkey_engine.pending_text()} ...", 1200
                 )
                 return True
-
-        if self._in_text_input():
-            return False
 
         pane = self.win.active_pane()
         ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)

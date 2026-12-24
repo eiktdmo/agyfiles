@@ -187,11 +187,29 @@ impl TaskManager {
                     dst = unique_copy_path(&dest_dir, &name);
                 }
 
-                let res = if is_move {
+                let meta = fs::symlink_metadata(src);
+                let is_symlink = meta
+                    .as_ref()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let is_dir = !is_symlink && meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+
+                let res = if is_dir && (dst == *src || dst.starts_with(src)) {
+                    Err("Cannot copy or move a folder into itself".into())
+                } else if is_move {
                     match fs::rename(src, &dst) {
                         Ok(()) => Ok(()),
                         Err(_) => {
-                            let r = if src.is_dir() {
+                            let r = if is_symlink {
+                                #[cfg(unix)]
+                                {
+                                    fs::read_link(src)
+                                        .and_then(|t| std::os::unix::fs::symlink(t, &dst))
+                                        .map_err(|e| e.to_string())
+                                }
+                                #[cfg(not(unix))]
+                                fs::copy(src, &dst).map(|_| ()).map_err(|e| e.to_string())
+                            } else if is_dir {
                                 copy_dir_recursive(src, &dst)
                             } else {
                                 fs::copy(src, &dst)
@@ -199,7 +217,7 @@ impl TaskManager {
                                     .map_err(|e| e.to_string())
                             };
                             if r.is_ok() {
-                                if src.is_dir() {
+                                if is_dir {
                                     let _ = fs::remove_dir_all(src);
                                 } else {
                                     let _ = fs::remove_file(src);
@@ -208,7 +226,16 @@ impl TaskManager {
                             r
                         }
                     }
-                } else if src.is_dir() {
+                } else if is_symlink {
+                    #[cfg(unix)]
+                    {
+                        fs::read_link(src)
+                            .and_then(|t| std::os::unix::fs::symlink(t, &dst))
+                            .map_err(|e| e.to_string())
+                    }
+                    #[cfg(not(unix))]
+                    fs::copy(src, &dst).map(|_| ()).map_err(|e| e.to_string())
+                } else if is_dir {
                     copy_dir_recursive(src, &dst)
                 } else {
                     fs::copy(src, &dst)

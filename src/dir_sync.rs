@@ -48,7 +48,11 @@ pub fn compare_entries(left: &[FileEntry], right: &[FileEntry]) -> DirCompareRes
 
     for l in left {
         if let Some(r) = right_by_name.get(l.name.as_str()) {
-            if l.is_dir || r.is_dir {
+            if l.is_dir != r.is_dir {
+                res.left_map.insert(l.name.clone(), SyncDiff::NewerHere);
+                continue;
+            }
+            if l.is_dir && r.is_dir {
                 res.left_map.insert(l.name.clone(), SyncDiff::Same);
                 continue;
             }
@@ -63,6 +67,7 @@ pub fn compare_entries(left: &[FileEntry], right: &[FileEntry]) -> DirCompareRes
                 None => {
                     if l.size != r.size {
                         res.left_map.insert(l.name.clone(), SyncDiff::NewerHere);
+                        res.newer_left.push(l.path.clone());
                     } else {
                         res.left_map.insert(l.name.clone(), SyncDiff::Same);
                     }
@@ -76,7 +81,11 @@ pub fn compare_entries(left: &[FileEntry], right: &[FileEntry]) -> DirCompareRes
 
     for r in right {
         if let Some(l) = left_by_name.get(r.name.as_str()) {
-            if l.is_dir || r.is_dir {
+            if l.is_dir != r.is_dir {
+                res.right_map.insert(r.name.clone(), SyncDiff::NewerHere);
+                continue;
+            }
+            if r.is_dir && l.is_dir {
                 res.right_map.insert(r.name.clone(), SyncDiff::Same);
                 continue;
             }
@@ -91,6 +100,7 @@ pub fn compare_entries(left: &[FileEntry], right: &[FileEntry]) -> DirCompareRes
                 None => {
                     if r.size != l.size {
                         res.right_map.insert(r.name.clone(), SyncDiff::NewerHere);
+                        res.newer_right.push(r.path.clone());
                     } else {
                         res.right_map.insert(r.name.clone(), SyncDiff::Same);
                     }

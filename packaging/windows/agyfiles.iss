@@ -2,7 +2,7 @@
 #define MyAppName "AgyFiles"
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "AgyApps"
-#define MyAppURL "https://github.com/agyapps/agyfiles"
+#define MyAppURL "https://github.com/eiktdmo/agyfiles"
 #define MyAppExeName "agyfiles.exe"
 #define MyAppLauncher "agyfiles.cmd"
 
@@ -37,6 +37,9 @@ Name: "addtopath"; Description: "Add AgyFiles to user PATH"; GroupDescription: "
 [Files]
 Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\..\qt_ui\agyfiles_qt.py"; DestDir: "{app}\qt_ui"; Flags: ignoreversion
+Source: "..\..\qt_ui\agy_ipc.py"; DestDir: "{app}\qt_ui"; Flags: ignoreversion
+Source: "..\..\qt_ui\dialogs_extra.py"; DestDir: "{app}\qt_ui"; Flags: ignoreversion
+Source: "..\..\qt_ui\hotkeys.py"; DestDir: "{app}\qt_ui"; Flags: ignoreversion
 Source: "..\..\qt_ui\native_style.py"; DestDir: "{app}\qt_ui"; Flags: ignoreversion
 Source: "..\..\qt_ui\pty_terminal.py"; DestDir: "{app}\qt_ui"; Flags: ignoreversion
 Source: "..\..\qt_ui\quick_look.py"; DestDir: "{app}\qt_ui"; Flags: ignoreversion

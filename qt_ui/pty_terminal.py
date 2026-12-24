@@ -264,6 +264,10 @@ class PtyTerminalWidget(QWidget):
 
         self._cols = 100
         self._rows = 14
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(30)
+        self._render_timer.timeout.connect(self._flush_render)
         if HAS_PYTE:
             self._pyte_screen = pyte.Screen(self._cols, self._rows)
             self._pyte_stream = pyte.Stream(self._pyte_screen)
@@ -400,17 +404,48 @@ class PtyTerminalWidget(QWidget):
         text = data.decode("utf-8", errors="replace")
         if self._pyte_stream is not None and self._pyte_screen is not None:
             self._pyte_stream.feed(text)
-            rendered = "\n".join(line.rstrip() for line in self._pyte_screen.display).rstrip()
         elif self._vt is not None:
             self._vt.feed(text)
+        else:
+            self._pending_raw = getattr(self, "_pending_raw", "") + text
+        if not self._render_timer.isActive():
+            self._render_timer.start()
+
+    def _flush_render(self) -> None:
+        if self._pyte_stream is not None and self._pyte_screen is not None:
+            rendered = "\n".join(line.rstrip() for line in self._pyte_screen.display).rstrip()
+        elif self._vt is not None:
             rendered = self._vt.render_text()
         else:
-            rendered = text
-
+            rendered = getattr(self, "_pending_raw", "")
+            self._pending_raw = ""
         self.view.setPlainText(rendered)
         cursor = self.view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         self.view.setTextCursor(cursor)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        try:
+            fm = self.view.fontMetrics()
+            cw = max(1, fm.horizontalAdvance("M"))
+            ch = max(1, fm.lineSpacing())
+            cols = max(20, (self.view.viewport().width() - 8) // cw)
+            rows = max(4, (self.view.viewport().height() - 8) // ch)
+            if cols == self._cols and rows == self._rows:
+                return
+            self._cols = cols
+            self._rows = rows
+            if self._pyte_screen is not None and hasattr(self._pyte_screen, "resize"):
+                self._pyte_screen.resize(rows, cols)
+            if HAS_UNIX_PTY and self._master_fd is not None:
+                fcntl.ioctl(
+                    self._master_fd,
+                    termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0),
+                )
+        except Exception:
+            pass
 
     def send_bytes(self, data: bytes) -> None:
         if not self._started or self._closing:
@@ -436,8 +471,13 @@ class PtyTerminalWidget(QWidget):
         self.shutdown()
         self._closing = False
         self._started = False
-        self._screen = _MinimalVtScreen()
-        self._view.setPlainText("")
+        self._vt = _MinimalVtScreen()
+        if getattr(self, "_pyte_screen", None) is not None:
+            try:
+                self._pyte_screen.reset()
+            except Exception:
+                pass
+        self.view.setPlainText("")
         self.ensure_started()
 
     def sync_dir(self, directory: Path) -> None:
@@ -446,6 +486,12 @@ class PtyTerminalWidget(QWidget):
         self.cwd = directory
         self.lbl_title.setText(f"Terminal ({directory})")
         if self._started and self.chk_sync.isChecked():
+            if HAS_UNIX_PTY and self._master_fd is not None and self._proc is not None:
+                try:
+                    if os.tcgetpgrp(self._master_fd) != os.getpgid(self._proc.pid):
+                        return
+                except OSError:
+                    pass
             escaped = str(directory).replace("'", "'\\''")
             self.send_bytes(f" cd '{escaped}'\n".encode("utf-8"))
 

@@ -281,7 +281,11 @@ class FilePane(QWidget):
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText("Filter...")
         self.filter_edit.setMaximumWidth(160)
-        self.filter_edit.textChanged.connect(self.refresh)
+        self.filter_edit.textChanged.connect(
+            lambda t="": self.model.set_filter_text(t)
+            if hasattr(self.model, "set_filter_text") and self.view_mode != "columns"
+            else self.refresh(refresh_git=False)
+        )
 
         nav.addWidget(self.breadcrumb, 1)
         nav.addWidget(self.filter_edit)
@@ -552,8 +556,9 @@ class FilePane(QWidget):
         else:
             self.lbl_git.hide()
 
-    def refresh(self) -> None:
-        self._refresh_git()
+    def refresh(self, refresh_git: bool = True) -> None:
+        if refresh_git:
+            self._refresh_git()
         self.model.load_directory(
             self.current_dir,
             show_hidden=self.get_hidden(),
@@ -1025,7 +1030,7 @@ class SettingsDialog(QDialog):
         )
         tools_form.addRow("Molecule extensions:", self.ed_mol_exts)
         self.ed_search = QLineEdit(self.settings.get("cmd_search", "agydesk"))
-        tools_form.addRow("Glint / Search app:", self.ed_search)
+        tools_form.addRow("AgyDesk / Search app:", self.ed_search)
         self.ed_term = QLineEdit(self.settings.get("cmd_terminal", "konsole"))
         tools_form.addRow("External terminal:", self.ed_term)
         tabs.addTab(tools_w, "External Tools")
@@ -1127,6 +1132,8 @@ class AgyFilesWindow(QMainWindow):
         self._tail_timer.timeout.connect(self._poll_tail_f)
 
         self.bridge = RustBridge(self, auto_start=True)
+        self._companion_server = None
+        self._start_companion_ipc()
         self.bridge.dirs_changed.connect(self._on_watched_dirs_changed)
         self.bridge.tasks_updated.connect(self._on_tasks_updated)
 
@@ -1326,7 +1333,6 @@ class AgyFilesWindow(QMainWindow):
         self.preview_text = QPlainTextEdit()
         self.preview_text.setReadOnly(True)
         self._preview_path: str = ""
-        pv.addWidget(self.preview_title)
         pv.addWidget(self.preview_img)
         pv.addWidget(self.preview_text, 1)
         self.preview_widget.setMinimumWidth(220)
@@ -1384,16 +1390,22 @@ class AgyFilesWindow(QMainWindow):
 
         m_view = mb.addMenu("&View")
         self.act_split = QAction(QIcon.fromTheme("view-split-left-right"), "Split View", self)
+        self.act_split.setCheckable(True)
+        self.act_split.setChecked(self.dual_pane)
         self.act_split.triggered.connect(self.toggle_dual_pane)
         m_view.addAction(self.act_split)
 
         self.act_preview = QAction(QIcon.fromTheme("view-preview"), "Preview Pane", self)
+        self.act_preview.setCheckable(True)
+        self.act_preview.setChecked(True)
         self.act_preview.triggered.connect(
             lambda: self.preview_widget.setVisible(not self.preview_widget.isVisible())
         )
         m_view.addAction(self.act_preview)
 
         self.act_console = QAction(QIcon.fromTheme("utilities-terminal"), "Embedded Terminal", self)
+        self.act_console.setCheckable(True)
+        self.act_console.setChecked(False)
         self.act_console.triggered.connect(self.toggle_terminal)
         m_view.addAction(self.act_console)
 
@@ -1421,10 +1433,12 @@ class AgyFilesWindow(QMainWindow):
             m_view.addAction(act)
 
         m_view.addSeparator()
-        act_hidden = QAction("Show Hidden Files", self)
-        act_hidden.setShortcut(QKeySequence("Ctrl+H"))
-        act_hidden.triggered.connect(self._toggle_hidden)
-        m_view.addAction(act_hidden)
+        self.act_hidden = QAction("Show Hidden Files", self)
+        self.act_hidden.setCheckable(True)
+        self.act_hidden.setChecked(bool(self.settings.get("show_hidden", False)))
+        self.act_hidden.setShortcut(QKeySequence("Ctrl+H"))
+        self.act_hidden.triggered.connect(self._toggle_hidden)
+        m_view.addAction(self.act_hidden)
 
         m_tools = mb.addMenu("&Tools")
         act_smart_clean = QAction(QIcon.fromTheme("edit-clear"), "Smart &Clean...", self)
@@ -1465,8 +1479,20 @@ class AgyFilesWindow(QMainWindow):
         m_tools.addAction(act_agemacs)
 
         act_search = QAction(QIcon.fromTheme("edit-find"), "Search in AgyDesk (Ctrl+G)", self)
-        act_search.triggered.connect(self._open_in_agydesk)
+        act_search.triggered.connect(lambda: self._open_in_agydesk(tab="search"))
         m_tools.addAction(act_search)
+
+        act_dups = QAction(QIcon.fromTheme("edit-copy"), "Find Duplicates in AgyDesk", self)
+        act_dups.triggered.connect(lambda: self._open_in_agydesk(tab="duplicates"))
+        m_tools.addAction(act_dups)
+
+        act_bloat = QAction(QIcon.fromTheme("drive-harddisk"), "Analyze Disk Bloat in AgyDesk", self)
+        act_bloat.triggered.connect(lambda: self._open_in_agydesk(tab="bloat"))
+        m_tools.addAction(act_bloat)
+
+        act_disc_vpns = QAction(QIcon.fromTheme("network-offline"), "Disconnect All VPNs & Remotes", self)
+        act_disc_vpns.triggered.connect(self._disconnect_all_vpns)
+        m_tools.addAction(act_disc_vpns)
 
         act_pop_term = QAction(QIcon.fromTheme("utilities-terminal"), "Pop Out External Terminal", self)
         act_pop_term.triggered.connect(self._pop_out_terminal)
@@ -1534,6 +1560,8 @@ class AgyFilesWindow(QMainWindow):
     def toggle_dual_pane(self) -> None:
         self.dual_pane = not self.dual_pane
         self.panes[1].setVisible(self.dual_pane)
+        if hasattr(self, "act_split"):
+            self.act_split.setChecked(self.dual_pane)
         if not self.dual_pane:
             self.active_pane_idx = 0
         self._sync_watcher()
@@ -1541,6 +1569,8 @@ class AgyFilesWindow(QMainWindow):
     def toggle_terminal(self) -> None:
         vis = not self.terminal_widget.isVisible()
         self.terminal_widget.setVisible(vis)
+        if hasattr(self, "act_console"):
+            self.act_console.setChecked(vis)
         if vis:
             self.terminal_widget.ensure_started()
             cur = self.active_pane().current_dir_path()
@@ -1556,7 +1586,7 @@ class AgyFilesWindow(QMainWindow):
         is_dark = QApplication.instance().palette().color(QPalette.ColorRole.Window).lightness() < 128
         dlg = QuickLookDialog(
             target,
-            mol_cmd=self.settings.get("cmd_mol", "agymol"),
+            mol_cmd=self.settings.get("cmd_mol", "agymolden"),
             dark=is_dark,
             parent=self,
         )
@@ -1783,7 +1813,15 @@ class AgyFilesWindow(QMainWindow):
                 if data.get("active"):
                     msg = self.bridge.disconnect_vpn(name)
                 else:
-                    msg = self.bridge.connect_vpn(name)
+                    if data.get("kind") == "custom":
+                        dlg = VpnCredentialsDialog(name, data.get("username", ""), self)
+                        if dlg.exec() != QDialog.DialogCode.Accepted:
+                            return
+                        user, pw = dlg.credentials()
+                        sudo_pw = dlg.sudo_password() if hasattr(dlg, "sudo_password") else ""
+                        msg = self.bridge.connect_vpn(name, username=user, vpn_pass=pw, sudo_pass=sudo_pw)
+                    else:
+                        msg = self.bridge.connect_vpn(name)
                 self.statusBar().showMessage(msg, 4000)
             except Exception as exc:
                 QMessageBox.warning(self, "VPN", str(exc))
@@ -1793,6 +1831,11 @@ class AgyFilesWindow(QMainWindow):
             if data.get("mounted") and mp and Path(mp).is_dir():
                 self.active_pane().navigate(Path(mp))
                 return
+            pw = ""
+            try:
+                pw = self.bridge.lookup_secret(data.get("name", ""))
+            except Exception:
+                pass
             try:
                 mp = self.bridge.mount_remote(
                     name=data.get("name", ""),
@@ -1801,18 +1844,44 @@ class AgyFilesWindow(QMainWindow):
                     remote_path=data.get("remote_path", "."),
                     port=data.get("port", ""),
                     vpn_name=data.get("vpn_name", ""),
+                    password=pw,
                 )
                 self._refresh_remote_sidebar()
                 if mp and Path(mp).is_dir():
                     self.active_pane().navigate(Path(mp))
             except Exception as exc:
+                dlg = SshAuthDialog(data.get("name", "Remote"), self)
+                if dlg.exec() == QDialog.DialogCode.Accepted and dlg.password():
+                    try:
+                        mp = self.bridge.mount_remote(
+                            name=data.get("name", ""),
+                            protocol=data.get("protocol", "sshfs"),
+                            host=data.get("host", ""),
+                            remote_path=data.get("remote_path", "."),
+                            port=data.get("port", ""),
+                            vpn_name=data.get("vpn_name", ""),
+                            password=dlg.password(),
+                        )
+                        self._refresh_remote_sidebar()
+                        if mp and Path(mp).is_dir():
+                            self.active_pane().navigate(Path(mp))
+                        return
+                    except Exception as exc2:
+                        exc = exc2
                 QMessageBox.warning(self, "Remote Mount", str(exc))
 
     def _open_file_external(self, raw_path: str) -> None:
+        from agy_ipc import open_in_agemacs, open_in_agymolden
+
         p = Path(raw_path)
         ext = p.suffix.lower()
-        if ext in MOLECULE_EXTS and shutil.which(self.settings.get("cmd_mol", "agymol")):
-            subprocess.Popen([self.settings["cmd_mol"], str(p)])
+        mol_exts = {f".{e.strip().lstrip('.').lower()}" for e in self.settings.get("mol_extensions", [])} | set(MOLECULE_EXTS) | {".gro", ".pqr", ".fchk"}
+        ed_exts = {f".{e.strip().lstrip('.').lower()}" for e in self.settings.get("editor_extensions", [])}
+        if ext in mol_exts:
+            open_in_agymolden(str(p), configured_cmd=self.settings.get("cmd_mol", "agymolden"))
+            return
+        if ext in ed_exts:
+            open_in_agemacs(files=[str(p)], configured_cmd=self.settings.get("cmd_editor", "agemacs"))
             return
         subprocess.Popen(["xdg-open", str(p)])
 
@@ -1853,10 +1922,13 @@ class AgyFilesWindow(QMainWindow):
         if ext == ".pdf":
             try:
                 import tempfile
+                pdftoppm_bin = shutil.which("pdftoppm")
+                if not pdftoppm_bin:
+                    raise FileNotFoundError("pdftoppm not found")
                 with tempfile.TemporaryDirectory() as td:
                     out_prefix = Path(td) / "page"
                     subprocess.run(
-                        ["/usr/bin/pdftoppm", "-png", "-singlefile", "-f", "1", "-l", "1", "-r", "120", str(path), str(out_prefix)],
+                        [pdftoppm_bin, "-png", "-singlefile", "-f", "1", "-l", "1", "-r", "120", str(path), str(out_prefix)],
                         check=True,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
@@ -1915,7 +1987,9 @@ class AgyFilesWindow(QMainWindow):
             return
         if ext in MOLECULE_EXTS:
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
+                with path.open("rb") as fh:
+                    raw = fh.read(262_144)
+                text = raw.decode("utf-8", errors="replace")
                 meta = parse_molecule_metadata(text, ext)
                 lines = text.splitlines()[:35]
                 self.preview_text.setPlainText(
@@ -1926,7 +2000,20 @@ class AgyFilesWindow(QMainWindow):
                 self.preview_text.setPlainText(str(exc))
             return
         try:
-            text = path.read_bytes()[:65536].decode("utf-8", errors="replace")
+            file_size = path.stat().st_size
+            with path.open("rb") as fh:
+                raw = fh.read(65_536)
+            if b"\x00" in raw[:8192]:
+                self.preview_text.setPlainText(
+                    f"Binary file ({format_size(file_size)})\nEditing is disabled for binary files."
+                )
+                return
+            text = raw.decode("utf-8", errors="replace")
+            if file_size > 65_536:
+                self.preview_text.setPlainText(
+                    text + f"\n\n--- Truncated (showing first 64 KiB of {format_size(file_size)}; read-only) ---"
+                )
+                return
             self.preview_text.setPlainText(text)
             self.preview_text.setReadOnly(False)
             self.btn_preview_save.show()
@@ -2017,9 +2104,11 @@ class AgyFilesWindow(QMainWindow):
         elif chosen == act_extract_arch and self.bridge.is_available():
             self.bridge.start_extract(target)
         elif chosen == act_ed:
-            subprocess.Popen([self.settings["cmd_editor"], str(target)])
+            from agy_ipc import open_in_agemacs
+            open_in_agemacs(files=local_paths, configured_cmd=self.settings.get("cmd_editor", "agemacs"))
         elif chosen == act_mol:
-            subprocess.Popen([self.settings["cmd_mol"], str(target)])
+            from agy_ipc import open_in_agymolden
+            open_in_agymolden(str(target), configured_cmd=self.settings.get("cmd_mol", "agymolden"))
         elif chosen == act_rename:
             self._open_bulk_rename()
         elif chosen == act_copy_other:
@@ -2041,8 +2130,14 @@ class AgyFilesWindow(QMainWindow):
             self.bridge.start_compress(local_paths, pane.current_dir)
         elif chosen == act_copy_path:
             QApplication.clipboard().setText(str(target))
-        elif chosen == act_trash and move_to_trash(target):
-            pane.refresh()
+        elif chosen == act_trash:
+            moved = 0
+            for lp in local_paths:
+                if move_to_trash(Path(lp)):
+                    moved += 1
+            if moved:
+                self.statusBar().showMessage(f"Moved {moved} item(s) to Trash.", 3000)
+                pane.refresh()
 
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self.settings, self)
@@ -2084,6 +2179,8 @@ class AgyFilesWindow(QMainWindow):
 
     def _jump_top(self) -> None:
         view = self.active_pane().active_view()
+        if not isinstance(view, QAbstractItemView):
+            return
         model = view.model()
         if model and model.rowCount() > 0:
             idx = model.index(0, 0)
@@ -2092,6 +2189,8 @@ class AgyFilesWindow(QMainWindow):
 
     def _jump_bottom(self) -> None:
         view = self.active_pane().active_view()
+        if not isinstance(view, QAbstractItemView):
+            return
         model = view.model()
         if model and model.rowCount() > 0:
             idx = model.index(model.rowCount() - 1, 0)
@@ -2103,6 +2202,8 @@ class AgyFilesWindow(QMainWindow):
 
     def _jump_to_prefix(self, ch: str) -> None:
         view = self.active_pane().active_view()
+        if not isinstance(view, QAbstractItemView):
+            return
         model = view.model()
         if not model:
             return
@@ -2133,6 +2234,8 @@ class AgyFilesWindow(QMainWindow):
 
     def _invert_selection(self) -> None:
         view = self.active_pane().active_view()
+        if not isinstance(view, QAbstractItemView):
+            return
         model = view.model()
         sel = view.selectionModel()
         if not model or not sel:
@@ -2146,7 +2249,10 @@ class AgyFilesWindow(QMainWindow):
             self._visual_anchor = None
             self.statusBar().showMessage("Visual selection off", 2000)
         else:
-            cur = self.active_pane().active_view().currentIndex()
+            view = self.active_pane().active_view()
+            if not isinstance(view, QAbstractItemView):
+                return
+            cur = view.currentIndex()
             self._visual_anchor = cur.row() if cur.isValid() else 0
             self.statusBar().showMessage("Visual selection ON (j/k to extend, V to exit)", 3000)
 
@@ -2156,6 +2262,8 @@ class AgyFilesWindow(QMainWindow):
             return
         import fnmatch
         view = self.active_pane().active_view()
+        if not isinstance(view, QAbstractItemView):
+            return
         model = view.model()
         sel = view.selectionModel()
         if not model or not sel:
@@ -2182,21 +2290,22 @@ class AgyFilesWindow(QMainWindow):
     def _paste_files(self) -> None:
         if not self._clipboard_files:
             return
-        dest = self.active_pane().current_dir
+        dest = str(self.active_pane().current_dir)
+        srcs = [str(p) for p in self._clipboard_files]
         if self._clipboard_cut:
-            self.bridge.start_move(self._clipboard_files, dest)
+            self.bridge.start_move(srcs, dest)
             self._clipboard_files = []
             self._clipboard_cut = False
         else:
-            self.bridge.start_copy(self._clipboard_files, dest)
+            self.bridge.start_copy(srcs, dest)
 
     def _transfer_to_other_pane(self, mode: str) -> None:
-        paths = self.active_pane().selected_paths()
+        paths = [str(p) for p in self.active_pane().selected_paths()]
         if not paths:
             return
         if not self.dual_pane:
             self.toggle_dual_pane()
-        dest = self.other_pane().current_dir
+        dest = str(self.other_pane().current_dir)
         if mode == "copy":
             self.bridge.start_copy(paths, dest)
         elif mode == "move":
@@ -2213,7 +2322,7 @@ class AgyFilesWindow(QMainWindow):
                     QMessageBox.warning(self, "Rsync", str(exc))
 
     def _delete_selected(self, permanent: bool = False) -> None:
-        paths = self.active_pane().selected_paths()
+        paths = [str(p) for p in self.active_pane().selected_paths()]
         if not paths:
             return
         verb = "PERMANENTLY DELETE" if permanent else "Move to Trash"
@@ -2233,7 +2342,7 @@ class AgyFilesWindow(QMainWindow):
             QMessageBox.warning(self, verb, str(exc))
 
     def _copy_selected_paths(self) -> None:
-        paths = self.active_pane().selected_paths()
+        paths = [str(p) for p in self.active_pane().selected_paths()]
         if paths:
             QApplication.clipboard().setText("\n".join(paths))
             self.statusBar().showMessage(f"Copied {len(paths)} path(s) to clipboard", 2500)
@@ -2271,12 +2380,24 @@ class AgyFilesWindow(QMainWindow):
         self.statusBar().showMessage(f"Toggled +x on {len(paths)} item(s)", 2500)
 
     def _open_in_agemacs(self) -> None:
-        paths = self.active_pane().selected_paths()
-        cmd = [self.settings.get("cmd_editor", "agemacs")] + (paths or [self.active_pane().current_dir])
-        subprocess.Popen(cmd)
+        from agy_ipc import open_in_agemacs
 
-    def _open_in_agydesk(self) -> None:
-        subprocess.Popen([self.settings.get("cmd_search", "agydesk"), self.active_pane().current_dir])
+        paths = [str(p) for p in self.active_pane().selected_paths()]
+        files = [p for p in paths if Path(p).is_file()]
+        cfg = self.settings.get("cmd_editor", "agemacs")
+        if files:
+            open_in_agemacs(files=files, configured_cmd=cfg)
+        else:
+            open_in_agemacs(directory=str(self.active_pane().current_dir), configured_cmd=cfg)
+
+    def _open_in_agydesk(self, tab: str = "search") -> None:
+        from agy_ipc import open_in_agydesk
+
+        open_in_agydesk(
+            str(self.active_pane().current_dir),
+            tab=tab,
+            configured_cmd=self.settings.get("cmd_search", "agydesk"),
+        )
 
     def _pop_out_terminal(self) -> None:
         term = self.settings.get("cmd_terminal", "konsole")
@@ -2284,17 +2405,19 @@ class AgyFilesWindow(QMainWindow):
         subprocess.Popen([term, "--workdir", cwd] if "konsole" in term else [term], cwd=cwd)
 
     def _open_terminal_with_selection(self) -> None:
+        import shlex
+
         if not self.terminal_widget.isVisible():
-            self.terminal_widget.show()
-        paths = self.active_pane().selected_paths()
-        first = paths[0] if paths else ""
-        fx = " ".join(f"'{p}'" for p in paths)
-        self.terminal_widget.send_command(f"export f='{first}' fx=\"{fx}\"")
+            self.toggle_terminal()
+        paths = [str(p) for p in self.active_pane().selected_paths()]
+        first = shlex.quote(paths[0]) if paths else "''"
+        fx = shlex.quote(" ".join(shlex.quote(p) for p in paths))
+        self.terminal_widget.send_command(f"export f={first} fx={fx}")
         self.terminal_widget.setFocus()
 
     def _open_run_template(self) -> None:
         paths = self.active_pane().selected_paths()
-        sel = paths[0] if paths else ""
+        sel = str(paths[0]) if paths else ""
         try:
             res = self.bridge.call("templates.list", {})
             templates = res.get("templates", [])
@@ -2329,7 +2452,12 @@ class AgyFilesWindow(QMainWindow):
         if not self._tail_active or not self._tail_path:
             return
         try:
-            lines = Path(self._tail_path).read_text(encoding="utf-8", errors="replace").splitlines()[-200:]
+            with open(self._tail_path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 65_536))
+                raw = fh.read(65_536)
+            lines = raw.decode("utf-8", errors="replace").splitlines()[-200:]
             self.preview_title.setText(f"Preview [tail -f] — {Path(self._tail_path).name}")
             self.preview_img.hide()
             self.preview_text.show()
@@ -2395,6 +2523,18 @@ class AgyFilesWindow(QMainWindow):
         saved.append(rem_save)
         self.settings["saved_remotes"] = saved
         save_settings(self.settings)
+        if self.bridge.is_available():
+            try:
+                self.bridge.add_remote(
+                    name=rem.get("name", rem["host"]),
+                    host=rem["host"],
+                    protocol=rem.get("protocol", "sshfs"),
+                    remote_path=rem.get("remote_path", "."),
+                    port=rem.get("port", ""),
+                    vpn_name=rem.get("vpn_name") or rem.get("vpn", ""),
+                )
+            except Exception as exc:
+                QMessageBox.warning(self, "Add Remote", str(exc))
         self._refresh_remote_sidebar()
 
     def _unmount_selected_remote(self) -> None:
@@ -2415,64 +2555,92 @@ class AgyFilesWindow(QMainWindow):
 
     def _export_session_backup(self) -> None:
         from PyQt6.QtWidgets import QFileDialog
-        path, _ = QFileDialog.getSaveFileName(self, "Export Session Backup", str(Path.home() / "agyfiles-backup.json"), "JSON (*.json)")
-        if path:
-            try:
-                self.bridge.call("backup.export", {"path": path})
-                self.statusBar().showMessage(f"Exported backup to {path}", 3000)
-            except Exception as exc:
-                QMessageBox.warning(self, "Export Backup", str(exc))
+        path, _ = QFileDialog.getSaveFileName(self, "Export Session Backup", str(Path.home() / "agyfiles-backup.json"), "JSON / Encrypted (*.json *.enc)")
+        if not path:
+            return
+        pw, ok = QInputDialog.getText(
+            self,
+            "Backup Passphrase",
+            "Optional encryption passphrase (leave blank for plaintext JSON):",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            return
+        try:
+            self.bridge.call("backup.export", {"path": path, "passphrase": pw})
+            self.statusBar().showMessage(f"Exported backup to {path}", 3000)
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Backup", str(exc))
 
     def _import_session_backup(self) -> None:
         from PyQt6.QtWidgets import QFileDialog
-        path, _ = QFileDialog.getOpenFileName(self, "Import Session Backup", str(Path.home()), "JSON (*.json)")
-        if path:
-            try:
-                self.bridge.call("backup.import", {"path": path})
-                self.statusBar().showMessage(f"Imported backup from {path}", 3000)
-            except Exception as exc:
-                QMessageBox.warning(self, "Import Backup", str(exc))
+        path, _ = QFileDialog.getOpenFileName(self, "Import Session Backup", str(Path.home()), "JSON / Encrypted (*.json *.enc)")
+        if not path:
+            return
+        pw, ok = QInputDialog.getText(
+            self,
+            "Backup Passphrase",
+            "Passphrase (leave blank if plaintext JSON):",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            return
+        try:
+            self.bridge.call("backup.import", {"path": path, "passphrase": pw, "apply": True})
+            self._refresh_remote_sidebar()
+            self.statusBar().showMessage(f"Imported backup from {path}", 3000)
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Backup", str(exc))
 
     def dispatch_hotkey(self, action: str) -> bool:
         pane = self.active_pane()
+        view = pane.active_view()
         if action == "dual_pane":
-            self.act_split.toggle()
+            self.toggle_dual_pane()
         elif action == "switch_pane":
             self._cycle_focus()
         elif action == "mark_toggle":
-            if hasattr(pane, "toggle_mark_current"):
-                pane.toggle_mark_current()
+            if isinstance(view, QAbstractItemView):
+                cur = view.currentIndex()
+                sm = view.selectionModel()
+                if cur.isValid() and sm is not None:
+                    sm.select(cur, QItemSelectionModel.SelectionFlag.Toggle | QItemSelectionModel.SelectionFlag.Rows)
         elif action == "select_all":
-            pane.current_view().selectAll()
+            if isinstance(view, QAbstractItemView):
+                view.selectAll()
         elif action == "copy_to_other":
-            self._copy_to_other()
+            self._transfer_to_other_pane("copy")
         elif action == "move_to_other":
-            self._move_to_other()
+            self._transfer_to_other_pane("move")
         elif action == "sync_to_other":
-            self._sync_to_other()
+            if not self.dual_pane:
+                self.toggle_dual_pane()
+            self._open_dir_sync()
         elif action == "run_calc":
-            self._run_selected_file()
+            self._open_run_template()
         elif action == "toggle_tail":
             self._toggle_tail_f()
         elif action == "yank_path":
             self._yank_path()
         elif action == "toggle_exec":
-            self._toggle_exec()
+            self._toggle_executable()
         elif action == "permissions":
-            self._edit_permissions()
-        elif action == "focus_filter":
-            self.search_box.setFocus()
-            self.search_box.selectAll()
+            self._open_chmod()
+        elif action in ("focus_filter", "jump_search"):
+            pane.filter_edit.setFocus()
+            pane.filter_edit.selectAll()
         elif action == "edit_path":
-            pane.focus_path_bar()
+            pane.breadcrumb.start_edit()
         elif action == "toggle_preview":
-            self.act_preview.toggle()
+            vis = not self.preview_widget.isVisible()
+            self.preview_widget.setVisible(vis)
+            self.act_preview.setChecked(vis)
         elif action == "toggle_console":
-            self.act_console.toggle()
+            self.toggle_terminal()
         elif action == "open_editor":
-            self._open_in_editor()
+            self._open_in_agemacs()
         elif action == "open_glint":
-            self._open_glint()
+            self._open_in_agydesk()
         elif action == "trash_delete":
             self._delete_selected()
         elif action == "undo_delete":
@@ -2480,9 +2648,9 @@ class AgyFilesWindow(QMainWindow):
         elif action == "new_folder":
             self._new_folder()
         elif action == "rename":
-            self._rename_selected()
+            self._open_bulk_rename()
         elif action == "toggle_hidden":
-            self.act_hidden.toggle()
+            self._toggle_hidden()
         elif action == "parent_dir":
             pane.go_up()
         elif action == "refresh":
@@ -2490,26 +2658,24 @@ class AgyFilesWindow(QMainWindow):
         elif action == "quit":
             self.close()
         elif action == "go_top":
-            pane.go_top()
+            self._jump_top()
         elif action == "go_bottom":
-            pane.go_bottom()
+            self._jump_bottom()
         elif action == "half_page_up":
-            pane.half_page_up()
+            self._half_page(False)
         elif action == "half_page_down":
-            pane.half_page_down()
+            self._half_page(True)
         elif action == "invert_selection":
-            pane.invert_selection()
+            self._invert_selection()
         elif action == "unmark_all":
-            pane.clear_marks()
+            if isinstance(view, QAbstractItemView):
+                view.clearSelection()
         elif action == "yank_files":
-            self._copy_selected()
+            self._yank_files(cut=False)
         elif action == "cut_files":
-            self._cut_selected()
+            self._yank_files(cut=True)
         elif action == "paste_files":
-            self._paste_into_active()
-        elif action == "jump_search":
-            self.search_box.setFocus()
-            self.search_box.selectAll()
+            self._paste_files()
         elif action == "next_match":
             self._jump_match(1)
         elif action == "prev_match":
@@ -2519,95 +2685,55 @@ class AgyFilesWindow(QMainWindow):
         elif action == "quick_jump":
             self._open_quick_jump()
         elif action == "dir_sizes":
-            self._compute_dir_sizes()
+            self._compute_subfolder_sizes()
         elif action == "visual_select":
-            pane.toggle_visual_select()
+            self._toggle_visual_mode()
         elif action == "compare_panes":
             self._compare_panes()
         else:
             return False
         return True
 
+    def _jump_match(self, delta: int) -> None:
+        view = self.active_pane().active_view()
+        if not isinstance(view, QAbstractItemView):
+            return
+        model = view.model()
+        if not model or model.rowCount() == 0:
+            return
+        cur = view.currentIndex()
+        row = cur.row() if cur.isValid() else 0
+        nxt = (row + delta) % model.rowCount()
+        idx = model.index(nxt, 0)
+        view.setCurrentIndex(idx)
+        view.scrollTo(idx)
+
     def _yank_path(self) -> None:
         paths = self.active_pane().selected_paths()
         if not paths:
-            cur = self.active_pane().current_path()
+            cur = self.active_pane().current_dir_path()
             if cur:
                 paths = [cur]
         if paths:
             QApplication.clipboard().setText("\n".join(str(p) for p in paths))
             self.statusBar().showMessage(f"Copied {len(paths)} path(s) to clipboard", 2500)
 
-    def _toggle_exec(self) -> None:
-        paths = self.active_pane().selected_paths()
-        if not paths:
-            return
-        import stat
-        changed = 0
-        for p in paths:
-            if p.is_file():
-                try:
-                    mode = p.stat().st_mode
-                    if mode & stat.S_IXUSR:
-                        p.chmod(mode & ~(stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
-                    else:
-                        p.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                    changed += 1
-                except OSError:
-                    pass
-        self.active_pane().refresh()
-        self.statusBar().showMessage(f"Toggled +x on {changed} file(s)", 2500)
-
-    def _copy_to_other(self) -> None:
-        if not self.dual_pane:
-            self.act_split.setChecked(True)
-        src_pane = self.active_pane()
-        dst_pane = self.right_pane if src_pane is self.left_pane else self.left_pane
-        paths = src_pane.selected_paths()
-        if paths and not dst_pane.in_archive():
-            self._start_transfer(paths, dst_pane.current_dir, move=False)
-
-    def _move_to_other(self) -> None:
-        if not self.dual_pane:
-            self.act_split.setChecked(True)
-        src_pane = self.active_pane()
-        dst_pane = self.right_pane if src_pane is self.left_pane else self.left_pane
-        paths = src_pane.selected_paths()
-        if paths and not dst_pane.in_archive():
-            self._start_transfer(paths, dst_pane.current_dir, move=True)
-
-    def _sync_to_other(self) -> None:
-        if not self.dual_pane:
-            self.act_split.setChecked(True)
-        self._open_dir_sync()
-
-    def _open_glint(self) -> None:
-        cmd = self.settings.get("cmd_search", "agydesk")
-        cwd = str(self.active_pane().current_dir)
-        try:
-            subprocess.Popen([cmd, cwd], start_new_session=True)
-        except OSError as exc:
-            QMessageBox.warning(self, "Glint / Search", f"Could not launch {cmd}: {exc}")
-
     def _show_shell_cmd_dialog(self) -> None:
         cwd = self.active_pane().current_dir
-        dlg = ShellCommandDialog(cwd, self)
+        dlg = ShellCommandDialog(Path(cwd), self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             cmd = dlg.command()
             if not cmd:
                 return
             if dlg.use_terminal():
-                self.act_console.setChecked(True)
-                self.terminal.send_command(cmd)
+                if not self.terminal_widget.isVisible():
+                    self.toggle_terminal()
+                self.terminal_widget.send_command(cmd)
             else:
                 subprocess.Popen(cmd, shell=True, cwd=str(cwd), start_new_session=True)
 
     def _show_glob_select_dialog(self) -> None:
-        dlg = GlobSelectDialog(self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            pat = dlg.pattern()
-            if pat:
-                self.active_pane().select_by_glob(pat)
+        self._select_by_glob()
 
     def _show_about_dialog(self) -> None:
         AboutDialog("0.1.0", self).exec()
@@ -2624,9 +2750,9 @@ class AgyFilesWindow(QMainWindow):
 
     def _compare_panes(self) -> None:
         if not self.dual_pane:
-            self.act_split.setChecked(True)
-        left_names = {e.name: e.size for e in self.left_pane.model.entries}
-        right_names = {e.name: e.size for e in self.right_pane.model.entries}
+            self.toggle_dual_pane()
+        left_names = {e.name: e.size for e in self.panes[0].model.entries}
+        right_names = {e.name: e.size for e in self.panes[1].model.entries}
         only_left = len([n for n in left_names if n not in right_names])
         only_right = len([n for n in right_names if n not in left_names])
         diff_size = len([n for n in left_names if n in right_names and left_names[n] != right_names[n]])
@@ -2634,6 +2760,69 @@ class AgyFilesWindow(QMainWindow):
             f"Compare: {only_left} only left, {only_right} only right, {diff_size} size diff",
             5000,
         )
+
+    def _start_companion_ipc(self) -> None:
+        try:
+            from PyQt6.QtNetwork import QLocalServer
+            from agy_ipc import AGYFILES_IPC, probe_and_prepare_server
+
+            srv = QLocalServer(self)
+            srv.newConnection.connect(self._on_companion_connection)
+            if probe_and_prepare_server(srv, AGYFILES_IPC):
+                self._companion_server = srv
+        except Exception:
+            self._companion_server = None
+
+    def _on_companion_connection(self) -> None:
+        if self._companion_server is None:
+            return
+        import json as _json
+        while self._companion_server.hasPendingConnections():
+            sock = self._companion_server.nextPendingConnection()
+            if sock is None:
+                continue
+            sock.waitForReadyRead(1000)
+            raw = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
+            sock.disconnectFromServer()
+            sock.deleteLater()
+            if not raw:
+                continue
+            try:
+                msg = _json.loads(raw)
+            except Exception:
+                msg = {"action": "reveal", "path": raw}
+            if not isinstance(msg, dict):
+                continue
+            action = msg.get("action")
+            if action == "reveal":
+                target = Path(str(msg.get("path") or "")).expanduser()
+                if target.is_dir():
+                    self.active_pane().navigate(target)
+                elif target.parent.is_dir():
+                    self.active_pane().navigate(target.parent)
+                    row = self.active_pane().model.row_for_name(target.name)
+                    view = self.active_pane().active_view()
+                    if row >= 0 and isinstance(view, QAbstractItemView):
+                        idx = self.active_pane().model.index(row, 0)
+                        view.setCurrentIndex(idx)
+                        view.scrollTo(idx)
+                if self.isMinimized():
+                    self.showNormal()
+                self.raise_()
+                self.activateWindow()
+            elif action == "compare":
+                left = Path(str(msg.get("left") or ""))
+                right = Path(str(msg.get("right") or ""))
+                if not self.dual_pane:
+                    self.toggle_dual_pane()
+                if left.is_dir():
+                    self.panes[0].navigate(left)
+                if right.is_dir():
+                    self.panes[1].navigate(right)
+                if self.isMinimized():
+                    self.showNormal()
+                self.raise_()
+                self.activateWindow()
 
     def _refresh_places_list(self) -> None:
         self.places_list.clear()
@@ -2693,6 +2882,11 @@ class AgyFilesWindow(QMainWindow):
                 self._last_dir_path.write_text(str(self.active_pane().current_dir), encoding="utf-8")
             except Exception:
                 pass
+        try:
+            if self._companion_server is not None:
+                self._companion_server.close()
+        except Exception:
+            pass
         try:
             self.terminal_widget.shutdown()
         except Exception:

@@ -29,7 +29,7 @@ pub enum BreezeIcon {
 }
 
 pub fn paint_breeze_icon(painter: &egui::Painter, rect: Rect, icon: BreezeIcon, color: Color32) {
-    let s = Stroke::new(1.35, color);
+    let s = Stroke::new(1.35_f32, color);
     let c = rect.center();
     let r = rect.width().min(rect.height()) * 0.36;
     match icon {
@@ -102,7 +102,7 @@ pub fn paint_breeze_icon(painter: &egui::Painter, rect: Rect, icon: BreezeIcon, 
             for i in 0..4 {
                 let a = (i as f32) * std::f32::consts::FRAC_PI_4;
                 let (dx, dy) = (a.cos() * r * 0.9, a.sin() * r * 0.9);
-                painter.line_segment([pos2(c.x - dx, c.y - dy), pos2(c.x + dx, c.y + dy)], Stroke::new(1.0, color));
+                painter.line_segment([pos2(c.x - dx, c.y - dy), pos2(c.x + dx, c.y + dy)], Stroke::new(1.0_f32, color));
             }
         }
         BreezeIcon::Moon => {
@@ -184,7 +184,7 @@ pub fn breeze_tool_btn(
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(3),
-                Stroke::new(1.0, accent),
+                Stroke::new(1.0_f32, accent),
                 egui::StrokeKind::Inside,
             );
         } else if hovered {
@@ -196,7 +196,7 @@ pub fn breeze_tool_btn(
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(3),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(61, 174, 233, 140)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(61, 174, 233, 140)),
                 egui::StrokeKind::Inside,
             );
         }

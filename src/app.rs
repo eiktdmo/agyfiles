@@ -135,10 +135,6 @@ impl PaneState {
     }
 
     fn open_tab(&mut self, dir: PathBuf, show_hidden: bool) {
-        if let Some(existing) = self.tabs.iter().position(|p| p == &dir) {
-            self.switch_tab(existing, show_hidden);
-            return;
-        }
         self.tabs.push(dir.clone());
         self.active_tab = self.tabs.len() - 1;
         self.current_dir = dir;
@@ -322,7 +318,7 @@ pub struct AgyFilesApp {
 
     // New power-user state
     watcher: DirWatcher,
-    git_rx: Option<Receiver<(usize, PathBuf, Option<GitDirInfo>)>>,
+    git_rx: [Option<Receiver<(usize, PathBuf, Option<GitDirInfo>)>>; 2],
     dir_size_rx: Option<Receiver<(usize, PathBuf, PathBuf, u64)>>,
     dir_size_cancel: Option<Arc<AtomicBool>>,
     task_manager: TaskManager,
@@ -475,7 +471,7 @@ impl AgyFilesApp {
             recorded_chord: Vec::new(),
             pending_chord: None,
             watcher: DirWatcher::new(),
-            git_rx: None,
+            git_rx: [None, None],
             dir_size_rx: None,
             dir_size_cancel: None,
             task_manager: TaskManager::new(),
@@ -553,7 +549,9 @@ impl AgyFilesApp {
     fn trigger_git_status(&mut self, pane_idx: usize) {
         let dir = self.panes[pane_idx].current_dir.clone();
         let (tx, rx) = mpsc::channel();
-        self.git_rx = Some(rx);
+        if pane_idx < self.git_rx.len() {
+            self.git_rx[pane_idx] = Some(rx);
+        }
         thread::spawn(move || {
             let info = query_git_dir(&dir);
             let _ = tx.send((pane_idx, dir, info));
@@ -840,12 +838,14 @@ impl AgyFilesApp {
                 self.clean_rx = None;
             }
         }
-        if let Some(rx) = &self.git_rx {
-            if let Ok((pane_idx, dir, info)) = rx.try_recv() {
-                if self.panes[pane_idx].current_dir == dir {
-                    self.panes[pane_idx].git_info = info;
+        for slot in 0..self.git_rx.len() {
+            if let Some(rx) = &self.git_rx[slot] {
+                if let Ok((pane_idx, dir, info)) = rx.try_recv() {
+                    if self.panes[pane_idx].current_dir == dir {
+                        self.panes[pane_idx].git_info = info;
+                    }
+                    self.git_rx[slot] = None;
                 }
-                self.git_rx = None;
             }
         }
         if let Some(rx) = &self.dir_size_rx {
@@ -1749,14 +1749,15 @@ impl AgyFilesApp {
                 let dir = self.active().current_dir.clone();
                 self.console.sync_dir(&dir);
                 if let Some(primary) = self.active().selected_primary() {
-                    let f_esc = primary.display().to_string().replace('\'', "'\\''");
+                    let f_esc = crate::fs_ops::shell_quote_single(&primary.display().to_string());
                     let fx: Vec<String> = self
                         .active()
                         .selected
                         .iter()
-                        .map(|p| format!("'{}'", p.display().to_string().replace('\'', "'\\''")))
+                        .map(|p| crate::fs_ops::shell_quote_single(&p.display().to_string()))
                         .collect();
-                    let export_cmd = format!(" export f='{}'; export fx=\"{}\"\n", f_esc, fx.join(" "));
+                    let fx_joined = crate::fs_ops::shell_quote_single(&fx.join(" "));
+                    let export_cmd = format!(" export f={}; export fx={}\n", f_esc, fx_joined);
                     self.console.send_raw(export_cmd.as_bytes());
                 }
                 fired_chord = true;
@@ -2993,7 +2994,7 @@ impl AgyFilesApp {
                                 let job = highlight_code(&path, &content, dark, font_size);
                                 egui::Frame::NONE
                                     .fill(bg)
-                                    .stroke(Stroke::new(1.0, border))
+                                    .stroke(Stroke::new(1.0_f32, border))
                                     .corner_radius(egui::CornerRadius::same(6))
                                     .inner_margin(egui::Margin::same(10))
                                     .show(ui, |ui| {
@@ -3288,7 +3289,7 @@ impl AgyFilesApp {
 
         let pane_frame = egui::Frame::group(ui.style())
             .fill(fill_col)
-            .stroke(Stroke::new(1.0, border_col))
+            .stroke(Stroke::new(1.0_f32, border_col))
             .corner_radius(egui::CornerRadius::same(4))
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
@@ -4282,9 +4283,9 @@ impl AgyFilesApp {
                                     if let (Some(a), Some(b)) = (it.next(), it.next()) {
                                         self.config.show_console = true;
                                         let cmd = format!(
-                                            "diff -u '{}' '{}'",
-                                            a.display(),
-                                            b.display()
+                                            "diff -u {} {}",
+                                            crate::fs_ops::shell_quote_single(&a.display().to_string()),
+                                            crate::fs_ops::shell_quote_single(&b.display().to_string())
                                         );
                                         self.console.run_command(&cmd);
                                     }
@@ -5225,8 +5226,8 @@ impl AgyFilesApp {
                                 };
                                 format!(
                                     "sudo openconnect --protocol={} {}\n",
-                                    proto,
-                                    entry.server.trim()
+                                    crate::fs_ops::shell_quote_single(proto),
+                                    crate::fs_ops::shell_quote_single(entry.server.trim())
                                 )
                             } else {
                                 format!("{}\n", entry.connect_cmd.trim())
@@ -5974,7 +5975,7 @@ fn col_resize_handle(ui: &mut egui::Ui, _id: &str, width: &mut f32, min_w: f32, 
     };
     ui.painter().line_segment(
         [rect.center_top(), rect.center_bottom()],
-        Stroke::new(1.0, col),
+        Stroke::new(1.0_f32, col),
     );
 }
 

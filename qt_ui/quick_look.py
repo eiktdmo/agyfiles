@@ -297,7 +297,7 @@ class QuickLookDialog(QDialog):
         mb = QHBoxLayout(self.mol_banner)
         mb.setContentsMargins(0, 0, 0, 0)
         self.lbl_mol_info = QLabel("")
-        self.btn_open_mol = QPushButton(QIcon.fromTheme("applications-science"), "Open in AgyMol")
+        self.btn_open_mol = QPushButton(QIcon.fromTheme("applications-science"), "Open in AgyMolden")
         self.btn_open_mol.clicked.connect(self._open_in_agymol)
         mb.addWidget(self.lbl_mol_info, 1)
         mb.addWidget(self.btn_open_mol)
@@ -489,6 +489,7 @@ class QuickLookDialog(QDialog):
         )
 
     def _open_in_agymol(self) -> None:
+        target_path = self.target_str
         if is_virtual_archive_path(self.target_str):
             arch_p, inner = parse_virtual_archive_path(self.target_str)
             data = read_archive_member_bytes(arch_p, inner, 10_000_000)
@@ -496,6 +497,9 @@ class QuickLookDialog(QDialog):
             tmp = tempfile.NamedTemporaryFile(suffix=suf, delete=False)
             tmp.write(data)
             tmp.close()
-            subprocess.Popen([self.mol_cmd, tmp.name])
-        else:
-            subprocess.Popen([self.mol_cmd, self.target_str])
+            target_path = tmp.name
+        try:
+            from agy_ipc import open_in_agymolden
+            open_in_agymolden(target_path, configured_cmd=self.mol_cmd or "agymolden")
+        except Exception:
+            subprocess.Popen([self.mol_cmd or "agymolden", target_path])

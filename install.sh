@@ -23,6 +23,7 @@ mkdir -p "$HOME/.local/bin" \
          "$HOME/.local/share/icons/hicolor/256x256/apps" \
          "$HOME/.local/share/applications"
 
+rm -f "$BIN_DST"
 cat > "$BIN_DST" <<EOF
 #!/usr/bin/env bash
 export AGYFILES_BIN="$BIN_SRC"
@@ -58,7 +59,7 @@ Type=Application
 Version=1.5
 Name=AgyFiles
 GenericName=Dual-Pane File Manager
-Comment=Fast KDE-styled file explorer integrated with agemacs, agymol, and glint
+Comment=Fast KDE-styled file explorer integrated with agemacs, agymolden, and agydesk
 Exec=$BIN_DST %u
 Icon=agyfiles
 Terminal=false

@@ -28,17 +28,25 @@ pub fn lookup_secret(service: &str, account: &str) -> Result<String, String> {
 }
 
 pub fn export_encrypted_backup(json_bytes: &[u8], passphrase: &str, out_path: &Path) -> Result<(), String> {
-    let tmp_in = out_path.with_extension("tmp_plain.json");
-    std::fs::write(&tmp_in, json_bytes).map_err(|e| format!("Write temp failed: {e}"))?;
-    let out = Command::new("openssl")
-        .args(["enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-in"])
-        .arg(&tmp_in)
-        .arg("-out")
+    let mut child = Command::new("openssl")
+        .args(["enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-out"])
         .arg(out_path)
-        .args(["-pass", &format!("pass:{passphrase}")])
-        .output()
+        .args(["-pass", "env:AGYFILES_BACKUP_PASS"])
+        .env("AGYFILES_BACKUP_PASS", passphrase)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("openssl not available: {e}"))?;
-    let _ = std::fs::remove_file(&tmp_in);
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(json_bytes)
+            .map_err(|e| format!("Write to openssl stdin failed: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("openssl wait failed: {e}"))?;
     if out.status.success() { Ok(()) } else { Err("openssl encryption failed".into()) }
 }
 
@@ -46,7 +54,8 @@ pub fn import_encrypted_backup(in_path: &Path, passphrase: &str) -> Result<Vec<u
     let out = Command::new("openssl")
         .args(["enc", "-d", "-aes-256-cbc", "-pbkdf2", "-in"])
         .arg(in_path)
-        .args(["-pass", &format!("pass:{passphrase}")])
+        .args(["-pass", "env:AGYFILES_BACKUP_PASS"])
+        .env("AGYFILES_BACKUP_PASS", passphrase)
         .output()
         .map_err(|e| format!("openssl not available: {e}"))?;
     if out.status.success() {
@@ -65,6 +74,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("agyfiles_backup_test.enc");
         let payload = br#"{"hosts":["hpc.example.edu"]}"#;
         export_encrypted_backup(payload, "test-pass-123", &tmp).unwrap();
+        assert!(!tmp.with_extension("tmp_plain.json").exists());
         let dec = import_encrypted_backup(&tmp, "test-pass-123").unwrap();
         assert_eq!(dec, payload);
         let _ = std::fs::remove_file(&tmp);

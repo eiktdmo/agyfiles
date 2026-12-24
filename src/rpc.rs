@@ -248,6 +248,12 @@ fn dispatch_method(state: &mut WorkerState, method: &str, params: &Value) -> Res
         "remote.list_mounts" => {
             let mut items = Vec::new();
             let mut seen = std::collections::HashSet::new();
+            let (shared_remotes, _shared_vpns) = crate::remote::load_shared_remotes();
+            for sr in shared_remotes {
+                if !state.config.remote_profiles.iter().any(|p| p.name == sr.name) {
+                    state.config.remote_profiles.push(sr);
+                }
+            }
             for p in &state.config.remote_profiles {
                 let mp = mount_point_for(&p.name);
                 let mounted = is_mounted(&mp);
@@ -796,15 +802,29 @@ fn dispatch_method(state: &mut WorkerState, method: &str, params: &Value) -> Res
                     .ok_or("Missing 'in_path'")?,
             );
             let passphrase = param_str(params, "passphrase").unwrap_or("");
+            let apply = param_bool(params, "apply", true);
             if passphrase.is_empty() {
                 let text = std::fs::read_to_string(&in_path)
                     .map_err(|e| format!("Failed to read backup: {e}"))?;
                 let parsed: Value = serde_json::from_str(&text)
                     .map_err(|e| format!("Invalid backup JSON: {e}"))?;
+                if apply {
+                    if let Ok(cfg) = serde_json::from_str::<AppConfig>(&text) {
+                        state.config = cfg;
+                        state.config.save();
+                    }
+                }
                 Ok(parsed)
             } else {
                 let raw = import_encrypted_backup(&in_path, passphrase)?;
-                Ok(json!({ "json_text": String::from_utf8_lossy(&raw) }))
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if apply {
+                    if let Ok(cfg) = serde_json::from_str::<AppConfig>(&text) {
+                        state.config = cfg;
+                        state.config.save();
+                    }
+                }
+                Ok(json!({ "json_text": text, "applied": apply }))
             }
         }
         "theme.info" => {
@@ -851,21 +871,32 @@ fn dispatch_method(state: &mut WorkerState, method: &str, params: &Value) -> Res
             let n = crate::fs_ops::restore_trashed_paths(&paths)?;
             Ok(json!({ "count": n }))
         }
-        "config.list_remotes" => Ok(json!({
-            "profiles": state.config.remote_profiles.iter().map(|p| json!({
-                "name": p.name,
-                "protocol": match p.protocol { RemoteProtocol::Sshfs => "sshfs", RemoteProtocol::Ftp => "ftp" },
-                "host": p.host,
-                "remote_path": p.remote_path,
-                "port": p.port,
-                "vpn_name": p.vpn_name,
-            })).collect::<Vec<_>>(),
-            "custom_vpns": state.config.custom_vpns.iter().map(|v| json!({
-                "name": v.name, "server": v.server, "protocol": v.protocol,
-                "username": v.username, "connect_cmd": v.connect_cmd,
-                "process_match": v.process_match,
-            })).collect::<Vec<_>>(),
-        })),
+        "config.list_remotes" => {
+            let (shared_remotes, shared_vpns) = crate::remote::load_shared_remotes();
+            for sr in shared_remotes {
+                state.config.remote_profiles.retain(|p| p.name != sr.name);
+                state.config.remote_profiles.push(sr);
+            }
+            for sv in shared_vpns {
+                state.config.custom_vpns.retain(|v| v.name != sv.name);
+                state.config.custom_vpns.push(sv);
+            }
+            Ok(json!({
+                "profiles": state.config.remote_profiles.iter().map(|p| json!({
+                    "name": p.name,
+                    "protocol": match p.protocol { RemoteProtocol::Sshfs => "sshfs", RemoteProtocol::Ftp => "ftp" },
+                    "host": p.host,
+                    "remote_path": p.remote_path,
+                    "port": p.port,
+                    "vpn_name": p.vpn_name,
+                })).collect::<Vec<_>>(),
+                "custom_vpns": state.config.custom_vpns.iter().map(|v| json!({
+                    "name": v.name, "server": v.server, "protocol": v.protocol,
+                    "username": v.username, "connect_cmd": v.connect_cmd,
+                    "process_match": v.process_match,
+                })).collect::<Vec<_>>(),
+            }))
+        }
         "config.add_remote" => {
             let name = param_str(params, "name").unwrap_or("").trim().to_string();
             let host = param_str(params, "host").unwrap_or("").trim().to_string();
@@ -873,6 +904,14 @@ fn dispatch_method(state: &mut WorkerState, method: &str, params: &Value) -> Res
                 return Err("Missing 'host'".into());
             }
             let name = if name.is_empty() { host.clone() } else { name };
+            let port_str = params
+                .get("port")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap_or_default();
             let prof = RemoteProfile {
                 name: name.clone(),
                 protocol: match param_str(params, "protocol").unwrap_or("sshfs") {
@@ -881,7 +920,7 @@ fn dispatch_method(state: &mut WorkerState, method: &str, params: &Value) -> Res
                 },
                 host,
                 remote_path: param_str(params, "remote_path").unwrap_or(".").to_string(),
-                port: param_str(params, "port").unwrap_or("").to_string(),
+                port: port_str,
                 vpn_name: param_str(params, "vpn_name").unwrap_or("").to_string(),
                 password: String::new(),
             };

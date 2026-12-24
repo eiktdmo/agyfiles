@@ -26,36 +26,62 @@ impl UndoStack {
         let Some(act) = self.undo.pop() else {
             return Ok(None);
         };
-        let msg = match &act {
+        let res = match &act {
             UndoAction::Rename { from, to } | UndoAction::Move { from, to } => {
-                std::fs::rename(to, from)?;
-                format!("Restored {}", from.display())
+                if std::fs::symlink_metadata(from).is_ok() {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("Destination already exists: {}", from.display()),
+                    ))
+                } else {
+                    std::fs::rename(to, from).map(|()| format!("Restored {}", from.display()))
+                }
             }
             UndoAction::CreateDir { path } => {
-                std::fs::remove_dir(path)?;
-                format!("Removed {}", path.display())
+                std::fs::remove_dir(path).map(|()| format!("Removed {}", path.display()))
             }
         };
-        self.redo.push(act);
-        Ok(Some(msg))
+        match res {
+            Ok(msg) => {
+                self.redo.push(act);
+                Ok(Some(msg))
+            }
+            Err(e) => {
+                self.undo.push(act);
+                Err(e)
+            }
+        }
     }
 
     pub fn redo(&mut self) -> std::io::Result<Option<String>> {
         let Some(act) = self.redo.pop() else {
             return Ok(None);
         };
-        let msg = match &act {
+        let res = match &act {
             UndoAction::Rename { from, to } | UndoAction::Move { from, to } => {
-                std::fs::rename(from, to)?;
-                format!("Re-applied {}", to.display())
+                if std::fs::symlink_metadata(to).is_ok() {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("Destination already exists: {}", to.display()),
+                    ))
+                } else {
+                    std::fs::rename(from, to).map(|()| format!("Re-applied {}", to.display()))
+                }
             }
             UndoAction::CreateDir { path } => {
-                std::fs::create_dir_all(path)?;
-                format!("Created {}", path.display())
+                std::fs::create_dir_all(path).map(|()| format!("Created {}", path.display()))
             }
         };
-        self.undo.push(act);
-        Ok(Some(msg))
+        match res {
+            Ok(msg) => {
+                self.undo.push(act);
+                Ok(Some(msg))
+            }
+            Err(e) => {
+                self.redo.push(act);
+                Err(e)
+            }
+        }
     }
 }
 

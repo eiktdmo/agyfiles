@@ -19,7 +19,7 @@ pub struct RemoteProfile {
     pub remote_path: String,
     pub port: String,
     pub vpn_name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub password: String,
 }
 
@@ -83,15 +83,15 @@ pub fn list_vpns(custom_vpns: &[CustomVpn]) -> Vec<VpnEntry> {
         }
         let pattern = if cv.process_match.trim().is_empty() {
             if !cv.server.trim().is_empty() {
-                "openconnect"
+                format!("openconnect.*{}", cv.server.trim())
             } else {
-                cv.connect_cmd.trim()
+                cv.connect_cmd.trim().to_string()
             }
         } else {
-            cv.process_match.trim()
+            cv.process_match.trim().to_string()
         };
         let active = Command::new("pgrep")
-            .args(["-f", pattern])
+            .args(["-f", &pattern])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
@@ -103,7 +103,7 @@ pub fn list_vpns(custom_vpns: &[CustomVpn]) -> Vec<VpnEntry> {
             protocol: cv.protocol.clone(),
             username: cv.username.clone(),
             connect_cmd: cv.connect_cmd.clone(),
-            process_match: pattern.to_string(),
+            process_match: pattern,
         });
     }
 
@@ -114,7 +114,7 @@ pub fn list_vpns(custom_vpns: &[CustomVpn]) -> Vec<VpnEntry> {
         .map(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
-                .filter_map(|l| l.split(':').next().map(|s| s.to_string()))
+                .filter_map(|l| l.rsplit_once(':').map(|(n, _)| n.replace("\\:", ":")))
                 .collect()
         })
         .unwrap_or_default();
@@ -124,13 +124,13 @@ pub fn list_vpns(custom_vpns: &[CustomVpn]) -> Vec<VpnEntry> {
         .output()
     {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut parts = line.split(':');
-            if let (Some(name), Some(kind)) = (parts.next(), parts.next()) {
+            if let Some((raw_name, kind)) = line.rsplit_once(':') {
+                let name = raw_name.replace("\\:", ":");
                 if kind.contains("vpn") || kind.contains("wireguard") {
                     vpns.push(VpnEntry {
-                        name: name.to_string(),
+                        name: name.clone(),
                         kind: kind.to_string(),
-                        active: active_set.contains(name),
+                        active: active_set.contains(&name),
                         server: String::new(),
                         protocol: String::new(),
                         username: String::new(),
@@ -144,8 +144,10 @@ pub fn list_vpns(custom_vpns: &[CustomVpn]) -> Vec<VpnEntry> {
 
     // Check Tailscale if installed
     if let Ok(out) = Command::new("tailscale").args(["status", "--json"]).output() {
-        let txt = String::from_utf8_lossy(&out.stdout);
-        let active = txt.contains("\"BackendState\":\"Running\"");
+        let active = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            .ok()
+            .and_then(|v| v.get("BackendState").and_then(|s| s.as_str()).map(|s| s == "Running"))
+            .unwrap_or(false);
         vpns.push(VpnEntry {
             name: "Tailscale".into(),
             kind: "tailscale".into(),
@@ -174,13 +176,19 @@ pub fn connect_custom_vpn(
         } else {
             entry.protocol.trim()
         };
-        let mut cmd = if !sudo_pass.is_empty() {
+        let sudo_cached = !sudo_pass.is_empty()
+            && Command::new("sudo")
+                .args(["-n", "true"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        let mut cmd = if !sudo_pass.is_empty() && !sudo_cached {
             let mut c = Command::new("sudo");
             c.args(["-S", "openconnect"]);
             c
         } else {
             let mut c = Command::new("sudo");
-            c.arg("openconnect");
+            c.args(["-n", "openconnect"]);
             c
         };
         cmd.arg(format!("--protocol={}", proto))
@@ -200,7 +208,7 @@ pub fn connect_custom_vpn(
             .spawn()
             .map_err(|e| format!("Failed to start openconnect: {}", e))?;
         if let Some(mut stdin) = child.stdin.take() {
-            let payload = if !sudo_pass.is_empty() {
+            let payload = if !sudo_pass.is_empty() && !sudo_cached {
                 format!("{}\n{}\n", sudo_pass, vpn_pass)
             } else {
                 format!("{}\n", vpn_pass)
@@ -312,6 +320,13 @@ pub fn toggle_vpn(entry: &VpnEntry) -> Result<String, String> {
         return disconnect_vpn(entry);
     }
 
+    if entry.kind == "custom" {
+        return Err(format!(
+            "Custom VPN '{}' requires interactive or credential connect",
+            entry.name
+        ));
+    }
+
     if entry.kind == "tailscale" {
         let out = Command::new("tailscale")
             .arg("up")
@@ -346,22 +361,7 @@ pub fn ensure_vpn_connected(vpn_spec: &str) -> Result<(), String> {
         let _ = Command::new("tailscale").arg("up").output();
         return Ok(());
     }
-    // If it contains spaces, treat as a custom shell pre-connect command (e.g. openconnect / wg-quick)
-    if spec.contains(' ') {
-        let out = Command::new("bash")
-            .arg("-c")
-            .arg(spec)
-            .output()
-            .map_err(|e| format!("Pre-connect command failed: {}", e))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        return Err(format!(
-            "VPN command failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    // Otherwise treat as NetworkManager VPN name
+    // Always treat as NetworkManager VPN name (supports names with spaces safely)
     let active = Command::new("nmcli")
         .args(["-t", "-f", "NAME", "connection", "show", "--active"])
         .output()
@@ -404,6 +404,13 @@ pub fn mount_point_for(name: &str) -> PathBuf {
     mount_base_dir().join(if safe.is_empty() { "remote" } else { &safe })
 }
 
+pub fn unescape_proc_mounts_path(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
 pub fn is_mounted(mountpoint: &Path) -> bool {
     let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
         return false;
@@ -412,7 +419,7 @@ pub fn is_mounted(mountpoint: &Path) -> bool {
     mounts.lines().any(|line| {
         line.split_whitespace()
             .nth(1)
-            .map(|p| p == target.as_ref())
+            .map(|p| unescape_proc_mounts_path(p) == target.as_ref())
             .unwrap_or(false)
     })
 }
@@ -460,10 +467,14 @@ pub fn mount_remote(
 ) -> Result<PathBuf, String> {
     ensure_vpn_connected(&profile.vpn_name)?;
     let mp = mount_point_for(&profile.name);
-    fs::create_dir_all(&mp).map_err(|e| format!("Cannot create mount dir: {}", e))?;
     if is_mounted(&mp) {
-        return Ok(mp);
+        if fs::read_dir(&mp).is_ok() {
+            return Ok(mp);
+        }
+        // Stale FUSE mount (e.g. ENOTCONN) -> unmount before recreating
+        let _ = unmount_remote(&mp);
     }
+    fs::create_dir_all(&mp).map_err(|e| format!("Cannot create mount dir: {}", e))?;
 
     let effective_pw = password_override
         .filter(|s| !s.is_empty())
@@ -515,15 +526,59 @@ pub fn mount_remote(
             }
         }
         RemoteProtocol::Ftp => {
-            let url = if profile.host.starts_with("ftp://") {
-                profile.host.clone()
+            let raw_host = profile.host.trim();
+            let (scheme, rest) = if let Some(r) = raw_host.strip_prefix("ftp://") {
+                ("ftp://", r)
             } else {
-                format!("ftp://{}", profile.host.trim())
+                ("ftp://", raw_host)
             };
-            let out = Command::new("curlftpfs")
+            let (creds, host_part) = match rest.rsplit_once('@') {
+                Some((u, h)) => (Some(u), h),
+                None => (None, rest),
+            };
+            let port = profile.port.trim();
+            let host_with_port = if !port.is_empty() && !host_part.contains(':') {
+                format!("{host_part}:{port}")
+            } else {
+                host_part.to_string()
+            };
+            let rpath = profile.remote_path.trim().trim_start_matches('/');
+            let url = if !rpath.is_empty() && rpath != "." {
+                format!("{scheme}{host_with_port}/{rpath}")
+            } else {
+                format!("{scheme}{host_with_port}")
+            };
+            let mut cmd = Command::new("curlftpfs");
+            let mut temp_netrc: Option<PathBuf> = None;
+            if let Some(pw) = effective_pw {
+                let user = creds.unwrap_or("anonymous").split(':').next().unwrap_or("anonymous");
+                let host_only = host_part.split(':').next().unwrap_or(host_part);
+                let netrc_path = std::env::temp_dir()
+                    .join(format!(".agyfiles_netrc_{}", std::process::id()));
+                let netrc_body = format!("machine {host_only} login {user} password {pw}\n");
+                if fs::write(&netrc_path, netrc_body.as_bytes()).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&netrc_path, fs::Permissions::from_mode(0o600));
+                    }
+                    cmd.env("NETRC", &netrc_path);
+                    cmd.args(["-o", "netrc"]);
+                    temp_netrc = Some(netrc_path);
+                } else {
+                    return Err("Failed to write temporary netrc file for FTP authentication".into());
+                }
+            } else if let Some(u) = creds {
+                cmd.args(["-o", &format!("user={u}")]);
+            }
+            let out_res = cmd
                 .arg(&url)
                 .arg(&mp)
-                .output()
+                .output();
+            if let Some(p) = temp_netrc {
+                let _ = fs::remove_file(p);
+            }
+            let out = out_res
                 .map_err(|e| format!("curlftpfs not found (install curlftpfs): {}", e))?;
             if out.status.success() {
                 Ok(mp)
@@ -538,8 +593,13 @@ pub fn mount_remote(
 }
 
 pub fn unmount_remote(mountpoint: &Path) -> Result<String, String> {
-    for bin in ["fusermount3", "fusermount"] {
-        if let Ok(out) = Command::new(bin).arg("-u").arg(mountpoint).output() {
+    for (bin, args) in [
+        ("fusermount3", ["-u"].as_slice()),
+        ("fusermount", ["-u"].as_slice()),
+        ("fusermount3", ["-uz"].as_slice()),
+        ("fusermount", ["-uz"].as_slice()),
+    ] {
+        if let Ok(out) = Command::new(bin).args(args).arg(mountpoint).output() {
             if out.status.success() {
                 return Ok(format!("Unmounted {}", mountpoint.display()));
             }
@@ -566,6 +626,9 @@ pub fn rsync_transfer(
             "--exclude=__pycache__",
         ]);
     }
+    if !sources.is_empty() {
+        cmd.arg("--");
+    }
     for s in sources {
         cmd.arg(s);
     }
@@ -585,5 +648,309 @@ pub fn rsync_transfer(
             "rsync error: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ))
+    }
+}
+
+#[cfg(test)]
+mod remote_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_remote_profile_skips_serializing_password() {
+        let p = RemoteProfile {
+            name: "hpc".into(),
+            protocol: RemoteProtocol::Sshfs,
+            host: "hpc.example.edu".into(),
+            remote_path: "/scratch".into(),
+            port: "22".into(),
+            vpn_name: String::new(),
+            password: "super-secret-password".into(),
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("super-secret-password"));
+    }
+
+    #[test]
+    fn test_unescape_proc_mounts_and_custom_vpn_toggle() {
+        assert_eq!(unescape_proc_mounts_path("/mnt/my\\040drive"), "/mnt/my drive");
+        let entry = VpnEntry {
+            name: "corp".into(),
+            kind: "custom".into(),
+            active: false,
+            server: "vpn.example.com".into(),
+            protocol: "gp".into(),
+            username: String::new(),
+            connect_cmd: String::new(),
+            process_match: String::new(),
+        };
+        assert!(toggle_vpn(&entry).is_err());
+    }
+}
+
+pub fn shared_remotes_path() -> PathBuf {
+    if let Ok(p) = std::env::var("AGYAPPS_REMOTES_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("agyapps").join("remotes.json");
+        }
+    }
+    if let Some(ud) = directories::UserDirs::new() {
+        #[cfg(windows)]
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return PathBuf::from(appdata).join("agyapps").join("remotes.json");
+            }
+        }
+        return ud.home_dir().join(".config").join("agyapps").join("remotes.json");
+    }
+    PathBuf::from(".config/agyapps/remotes.json")
+}
+
+pub fn load_shared_remotes_from(path: &Path) -> (Vec<RemoteProfile>, Vec<CustomVpn>) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let mut profiles = Vec::new();
+    if let Some(arr) = val.get("remotes").and_then(|v| v.as_array()) {
+        for item in arr {
+            let host_raw = item.get("host").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if host_raw.is_empty() {
+                continue;
+            }
+            let user = item.get("user").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let host = if !user.is_empty() && !host_raw.contains('@') {
+                format!("{user}@{host_raw}")
+            } else {
+                host_raw.to_string()
+            };
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.clone());
+            let protocol = match item.get("protocol").and_then(|v| v.as_str()).unwrap_or("sshfs") {
+                "ftp" => RemoteProtocol::Ftp,
+                _ => RemoteProtocol::Sshfs,
+            };
+            let remote_path = item
+                .get("remote_path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ".".into());
+            let port = item
+                .get("port")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.trim().to_string())
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .filter(|s| !s.is_empty() && s != "0")
+                .unwrap_or_default();
+            let vpn_name = item
+                .get("vpn_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            profiles.push(RemoteProfile {
+                name,
+                protocol,
+                host,
+                remote_path,
+                port,
+                vpn_name,
+                password: String::new(),
+            });
+        }
+    }
+
+    let mut vpns = Vec::new();
+    if let Some(arr) = val.get("vpns").and_then(|v| v.as_array()) {
+        for item in arr {
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            vpns.push(CustomVpn {
+                name,
+                server: item.get("server").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                protocol: item.get("protocol").and_then(|v| v.as_str()).unwrap_or("gp").to_string(),
+                username: item.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                connect_cmd: item.get("connect_cmd").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                process_match: item.get("process_match").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            });
+        }
+    }
+
+    (profiles, vpns)
+}
+
+pub fn load_shared_remotes() -> (Vec<RemoteProfile>, Vec<CustomVpn>) {
+    load_shared_remotes_from(&shared_remotes_path())
+}
+
+pub fn save_shared_remotes_to(path: &Path, profiles: &[RemoteProfile], vpns: &[CustomVpn]) {
+    use serde_json::{json, Map, Value};
+
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let existing: Value = fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({ "version": 1, "remotes": [], "vpns": [] }));
+
+    let mut existing_remotes: std::collections::HashMap<String, Map<String, Value>> =
+        std::collections::HashMap::new();
+    if let Some(arr) = existing.get("remotes").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(obj) = item.as_object() {
+                if let Some(n) = obj.get("name").and_then(|v| v.as_str()) {
+                    existing_remotes.insert(n.to_string(), obj.clone());
+                }
+            }
+        }
+    }
+
+    let mut out_remotes = Vec::with_capacity(existing_remotes.len() + profiles.len());
+    for p in profiles {
+        let mut obj = existing_remotes.remove(&p.name).unwrap_or_default();
+        obj.remove("password");
+        let (user, host) = match p.host.trim().rsplit_once('@') {
+            Some((u, h)) => (u.to_string(), h.to_string()),
+            None => (
+                obj.get("user").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                p.host.trim().to_string(),
+            ),
+        };
+        obj.insert("name".into(), json!(p.name));
+        obj.insert(
+            "protocol".into(),
+            json!(match p.protocol {
+                RemoteProtocol::Ftp => "ftp",
+                RemoteProtocol::Sshfs => "sshfs",
+            }),
+        );
+        obj.insert("host".into(), json!(host));
+        obj.insert("user".into(), json!(user));
+        if let Ok(port_num) = p.port.trim().parse::<u64>() {
+            if port_num > 0 {
+                obj.insert("port".into(), json!(port_num));
+            }
+        } else if !p.port.trim().is_empty() {
+            obj.insert("port".into(), json!(p.port.trim()));
+        }
+        obj.insert("remote_path".into(), json!(p.remote_path));
+        obj.insert("vpn_name".into(), json!(p.vpn_name));
+        out_remotes.push(Value::Object(obj));
+    }
+    // Preserve remotes added by companion apps (agemacs, agymolden) that weren't in memory here.
+    for (_name, obj) in existing_remotes {
+        out_remotes.push(Value::Object(obj));
+    }
+
+    let mut existing_vpns: std::collections::HashMap<String, Map<String, Value>> =
+        std::collections::HashMap::new();
+    if let Some(arr) = existing.get("vpns").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(obj) = item.as_object() {
+                if let Some(n) = obj.get("name").and_then(|v| v.as_str()) {
+                    existing_vpns.insert(n.to_string(), obj.clone());
+                }
+            }
+        }
+    }
+    let mut out_vpns: Vec<Value> = Vec::with_capacity(existing_vpns.len() + vpns.len());
+    for v in vpns {
+        let mut obj = existing_vpns.remove(&v.name).unwrap_or_default();
+        obj.insert("name".into(), json!(v.name));
+        obj.insert("server".into(), json!(v.server));
+        obj.insert("protocol".into(), json!(v.protocol));
+        obj.insert("username".into(), json!(v.username));
+        obj.insert("connect_cmd".into(), json!(v.connect_cmd));
+        obj.insert("process_match".into(), json!(v.process_match));
+        out_vpns.push(Value::Object(obj));
+    }
+    for (_name, obj) in existing_vpns {
+        out_vpns.push(Value::Object(obj));
+    }
+
+    let payload = json!({
+        "version": 1,
+        "remotes": out_remotes,
+        "vpns": out_vpns,
+    });
+
+    if let Ok(text) = serde_json::to_string_pretty(&payload) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, text.as_bytes()).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+pub fn save_shared_remotes(profiles: &[RemoteProfile], vpns: &[CustomVpn]) {
+    save_shared_remotes_to(&shared_remotes_path(), profiles, vpns);
+}
+
+#[cfg(test)]
+mod shared_remotes_tests {
+    use super::*;
+
+    #[test]
+    fn test_shared_remotes_roundtrip_preserves_extra_fields_and_omits_password() {
+        let tmp = std::env::temp_dir().join(format!("agyfiles_shared_rem_{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        fs::write(
+            &tmp,
+            r#"{
+              "version": 1,
+              "remotes": [
+                {
+                  "name": "HPC",
+                  "protocol": "sshfs",
+                  "host": "hpc.edu",
+                  "user": "chem",
+                  "port": 2222,
+                  "remote_path": "/scratch",
+                  "use_slurm": true,
+                  "identity_file": "~/.ssh/id_ed25519"
+                }
+              ],
+              "vpns": []
+            }"#,
+        )
+        .unwrap();
+
+        let (mut profiles, vpns) = load_shared_remotes_from(&tmp);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].host, "chem@hpc.edu");
+        assert_eq!(profiles[0].port, "2222");
+        profiles[0].password = "secret-pw".into();
+
+        save_shared_remotes_to(&tmp, &profiles, &vpns);
+        let saved = fs::read_to_string(&tmp).unwrap();
+        assert!(!saved.contains("secret-pw"));
+        assert!(saved.contains("\"use_slurm\": true"));
+        assert!(saved.contains("\"identity_file\""));
+        let _ = fs::remove_file(&tmp);
     }
 }

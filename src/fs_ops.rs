@@ -374,15 +374,29 @@ fn dir_size_quick(dir: &Path, max_entries: usize) -> u64 {
     total
 }
 
+pub fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 pub fn delete_paths(paths: &[PathBuf], permanent: bool) -> Result<usize, String> {
+    if !permanent {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        if trash::delete_all(paths).is_ok() {
+            return Ok(paths.len());
+        }
+    }
     let mut removed = 0;
     for p in paths {
         if permanent {
-            if p.is_dir() {
-                fs::remove_dir_all(p)
+            let meta = fs::symlink_metadata(p)
+                .map_err(|e| format!("Failed to stat {}: {}", p.display(), e))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                fs::remove_file(p)
                     .map_err(|e| format!("Failed to delete {}: {}", p.display(), e))?;
             } else {
-                fs::remove_file(p)
+                fs::remove_dir_all(p)
                     .map_err(|e| format!("Failed to delete {}: {}", p.display(), e))?;
             }
         } else {
@@ -415,31 +429,66 @@ pub fn restore_trashed_paths(original_paths: &[PathBuf]) -> Result<usize, String
     Ok(count)
 }
 
-pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+pub fn validate_single_name(name: &str) -> Result<&str, String> {
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.contains('/') {
-        return Err("Invalid folder name".into());
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err("Invalid name".into());
     }
+    Ok(trimmed)
+}
+
+pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let trimmed = validate_single_name(name)?;
     let target = parent.join(trimmed);
     fs::create_dir(&target).map_err(|e| format!("Cannot create folder: {}", e))?;
     Ok(target)
 }
 
 pub fn rename_item(path: &Path, new_name: &str) -> Result<PathBuf, String> {
-    let trimmed = new_name.trim();
-    if trimmed.is_empty() || trimmed.contains('/') {
-        return Err("Invalid name".into());
-    }
+    let trimmed = validate_single_name(new_name)?;
     let parent = path.parent().ok_or("Cannot determine parent folder")?;
     let target = parent.join(trimmed);
+    if target != path && fs::symlink_metadata(&target).is_ok() {
+        return Err(format!("'{}' already exists", trimmed));
+    }
     fs::rename(path, &target).map_err(|e| format!("Rename failed: {}", e))?;
     Ok(target)
+}
+
+fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
+    let Ok(c_src) = fs::canonicalize(src) else {
+        return false;
+    };
+    let c_dst = fs::canonicalize(dst).unwrap_or_else(|_| dst.to_path_buf());
+    c_dst == c_src || c_dst.starts_with(&c_src)
 }
 
 pub fn copy_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     let name = src.file_name().ok_or("Invalid source name")?;
     let target = dest_dir.join(name);
-    if src.is_dir() {
+    if target != src && fs::symlink_metadata(&target).is_ok() {
+        return Err(format!("'{}' already exists in destination", name.to_string_lossy()));
+    }
+    let meta = fs::symlink_metadata(src).map_err(|e| format!("Copy failed: {}", e))?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let link_target = fs::read_link(src).map_err(|e| format!("Copy failed: {}", e))?;
+            std::os::unix::fs::symlink(link_target, &target)
+                .map_err(|e| format!("Copy failed: {}", e))?;
+        }
+        #[cfg(not(unix))]
+        fs::copy(src, &target).map_err(|e| format!("Copy failed: {}", e))?;
+    } else if meta.is_dir() {
+        if is_same_or_descendant(src, dest_dir) {
+            return Err("Cannot copy a folder into itself".into());
+        }
         copy_dir_recursive(src, &target)?;
     } else {
         fs::copy(src, &target).map_err(|e| format!("Copy failed: {}", e))?;
@@ -448,11 +497,27 @@ pub fn copy_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    if is_same_or_descendant(src, dst) {
+        return Err("Cannot copy a folder into itself".into());
+    }
     fs::create_dir_all(dst).map_err(|e| format!("Cannot create dir {}: {}", dst.display(), e))?;
     for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
         let p = entry.path();
         let target = dst.join(entry.file_name());
-        if p.is_dir() {
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) => return Err(format!("Copy failed: {}", e)),
+        };
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                let link_target = fs::read_link(&p).map_err(|e| format!("Copy failed: {}", e))?;
+                std::os::unix::fs::symlink(link_target, &target)
+                    .map_err(|e| format!("Copy failed: {}", e))?;
+            }
+            #[cfg(not(unix))]
+            fs::copy(&p, &target).map_err(|e| format!("Copy failed: {}", e))?;
+        } else if meta.is_dir() {
             copy_dir_recursive(&p, &target)?;
         } else {
             fs::copy(&p, &target).map_err(|e| format!("Copy failed: {}", e))?;
@@ -464,8 +529,18 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 pub fn move_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     let name = src.file_name().ok_or("Invalid source name")?;
     let target = dest_dir.join(name);
-    fs::rename(src, &target).map_err(|e| format!("Move failed: {}", e))?;
-    Ok(target)
+    if is_same_or_descendant(src, dest_dir) {
+        return Err("Cannot move a folder into itself".into());
+    }
+    match fs::rename(src, &target) {
+        Ok(()) => Ok(target),
+        Err(e) if e.raw_os_error() == Some(18) => {
+            let copied = copy_to_dir(src, dest_dir)?;
+            delete_paths(&[src.to_path_buf()], true)?;
+            Ok(copied)
+        }
+        Err(e) => Err(format!("Move failed: {}", e)),
+    }
 }
 
 pub fn suggest_run_command(path: &Path) -> Option<String> {
@@ -474,13 +549,14 @@ pub fn suggest_run_command(path: &Path) -> Option<String> {
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     let name = path.file_name()?.to_string_lossy();
+    let q = shell_quote_single(&name);
     match ext.as_str() {
-        "sh" | "bash" => Some(format!("bash \"{}\"", name)),
-        "py" => Some(format!("python3 \"{}\"", name)),
-        "slurm" | "sbatch" => Some(format!("sbatch \"{}\"", name)),
-        "pbs" => Some(format!("qsub \"{}\"", name)),
-        "inp" => Some(format!("orca \"{}\" > \"{}.out\" &", name, name)),
-        "com" | "gjf" => Some(format!("g16 \"{}\"", name)),
+        "sh" | "bash" => Some(format!("bash {}", q)),
+        "py" => Some(format!("python3 {}", q)),
+        "slurm" | "sbatch" => Some(format!("sbatch {}", q)),
+        "pbs" => Some(format!("qsub {}", q)),
+        "inp" => Some(format!("orca {} > {} &", q, shell_quote_single(&format!("{}.out", name)))),
+        "com" | "gjf" => Some(format!("g16 {}", q)),
         _ => None,
     }
 }
@@ -543,14 +619,18 @@ pub fn set_permissions(path: &Path, mode: u32, recursive: bool) -> Result<String
     let clean = mode & 0o777;
     fs::set_permissions(path, fs::Permissions::from_mode(clean))
         .map_err(|e| format!("chmod failed: {}", e))?;
-    if recursive && path.is_dir() {
+    if recursive && fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false) {
         let mut stack = vec![path.to_path_buf()];
         while let Some(dir) = stack.pop() {
             if let Ok(rd) = fs::read_dir(&dir) {
                 for entry in rd.flatten() {
                     let p = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
                     let _ = fs::set_permissions(&p, fs::Permissions::from_mode(clean));
-                    if p.is_dir() {
+                    if meta.is_dir() {
                         stack.push(p);
                     }
                 }
@@ -624,10 +704,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.contains('/') {
-        return Err("Invalid file name".into());
-    }
+    let trimmed = validate_single_name(name)?;
     let dest = parent.join(trimmed);
     if dest.exists() {
         return Err(format!("'{}' already exists", trimmed));
@@ -637,10 +714,7 @@ pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn create_symlink(target: &Path, link_dir: &Path, link_name: &str) -> Result<PathBuf, String> {
-    let trimmed = link_name.trim();
-    if trimmed.is_empty() || trimmed.contains('/') {
-        return Err("Invalid link name".into());
-    }
+    let trimmed = validate_single_name(link_name)?;
     let dest = link_dir.join(trimmed);
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, &dest)
@@ -658,12 +732,38 @@ pub fn create_symlink(target: &Path, link_dir: &Path, link_name: &str) -> Result
     Ok(dest)
 }
 
+fn has_unsafe_archive_entry(listing: &str) -> bool {
+    for raw in listing.lines() {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with('/') || entry.starts_with('\\') {
+            return true;
+        }
+        if entry.split(['/', '\\']).any(|seg| seg == "..") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn extract_archive(path: &Path) -> Result<String, String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.to_string_lossy().to_lowercase();
     let out = if name.ends_with(".zip") {
+        let list_out = Command::new("zipinfo")
+            .arg("-1")
+            .arg(path)
+            .output()
+            .map_err(|e| format!("Cannot inspect zip archive: {}", e))?;
+        if list_out.status.success()
+            && has_unsafe_archive_entry(&String::from_utf8_lossy(&list_out.stdout))
+        {
+            return Err("Refusing to extract archive with unsafe path traversal entries".into());
+        }
         Command::new("unzip")
-            .arg("-o")
+            .arg("-n")
             .arg(path)
             .arg("-d")
             .arg(parent)
@@ -674,6 +774,16 @@ pub fn extract_archive(path: &Path) -> Result<String, String> {
         || name.ends_with(".tar.bz2")
         || name.ends_with(".tar")
     {
+        let list_out = Command::new("tar")
+            .arg("-tf")
+            .arg(path)
+            .output()
+            .map_err(|e| format!("Cannot inspect tar archive: {}", e))?;
+        if list_out.status.success()
+            && has_unsafe_archive_entry(&String::from_utf8_lossy(&list_out.stdout))
+        {
+            return Err("Refusing to extract archive with unsafe path traversal entries".into());
+        }
         Command::new("tar")
             .arg("-xf")
             .arg(path)
@@ -703,10 +813,15 @@ pub fn compress_to_tar_gz(paths: &[PathBuf], dest_dir: &Path) -> Result<String, 
         .unwrap_or_else(|| "archive".into());
     let archive = dest_dir.join(format!("{}.tar.gz", base));
     let mut cmd = Command::new("tar");
-    cmd.arg("-czf").arg(&archive).arg("-C").arg(dest_dir);
+    cmd.arg("-czf").arg(&archive);
     for p in paths {
-        if let Some(n) = p.file_name() {
-            cmd.arg(n);
+        if let (Some(parent), Some(n)) = (p.parent(), p.file_name()) {
+            let parent_dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            cmd.arg("-C").arg(parent_dir).arg("--").arg(n);
         }
     }
     match cmd.output() {
@@ -754,4 +869,26 @@ pub fn dir_total_size(path: &Path) -> (u64, usize) {
         }
     }
     (total, count)
+}
+
+#[cfg(test)]
+mod fs_ops_regression_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_suggest_run_command_escapes_shell_metacharacters() {
+        let cmd = suggest_run_command(Path::new("/tmp/$(id).sh")).unwrap();
+        assert_eq!(cmd, "bash '$(id).sh'");
+    }
+
+    #[test]
+    fn test_copy_dir_recursive_rejects_self_copy() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("agyfiles_selfcopy_{nanos}"));
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(copy_dir_recursive(&root, &sub).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

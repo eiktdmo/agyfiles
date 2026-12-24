@@ -17,28 +17,40 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 UI_DIR = Path(__file__).resolve().parent
 
 
+def _is_native_binary(p: Path) -> bool:
+    """Return True if *p* is a regular executable that is not a `#!` shell wrapper."""
+    if not p.is_file():
+        return False
+    try:
+        with p.open("rb") as f:
+            return f.read(2) != b"#!"
+    except OSError:
+        return False
+
+
 def resolve_agyfiles_binary() -> Optional[Path]:
     """Resolve the Rust `agyfiles` binary in priority order:
     1. AGYFILES_BIN env var
-    2. ROOT_DIR/target/release/agyfiles(.exe)
-    3. Sibling binary next to agyfiles_qt.py / installed bundle
-    4. shutil.which("agyfiles")
+    2. ROOT_DIR/target/release/agyfiles(.exe) (must be native ELF, not wrapper)
+    3. ROOT_DIR/target/debug/agyfiles(.exe)
+    4. Sibling binary next to agyfiles_qt.py / installed bundle
+    5. shutil.which("agyfiles")
     """
     exe = "agyfiles.exe" if sys.platform == "win32" else "agyfiles"
 
     env_bin = os.environ.get("AGYFILES_BIN", "").strip()
     if env_bin:
         p = Path(env_bin).expanduser()
-        if p.is_file():
+        if _is_native_binary(p):
             return p
 
-    release_bin = ROOT_DIR / "target" / "release" / exe
-    if release_bin.is_file():
-        return release_bin
-
-    sibling_bin = UI_DIR / exe
-    if sibling_bin.is_file():
-        return sibling_bin
+    for candidate in (
+        ROOT_DIR / "target" / "release" / exe,
+        ROOT_DIR / "target" / "debug" / exe,
+        UI_DIR / exe,
+    ):
+        if _is_native_binary(candidate):
+            return candidate
 
     which_bin = shutil.which("agyfiles")
     if which_bin:
@@ -132,13 +144,22 @@ class RustBridge(QObject):
         req_id = self._next_id
         self._next_id += 1
         payload = json.dumps({"id": req_id, "method": method, "params": params or {}})
+        _NON_IDEMPOTENT = {
+            "clean.trash",
+            "rename.execute",
+            "tasks.start_copy",
+            "tasks.start_move",
+            "remote.rsync",
+        }
         try:
             proc.stdin.write(payload + "\n")
             proc.stdin.flush()
             line = proc.stdout.readline()
         except (BrokenPipeError, OSError) as exc:
-            # Retry once after restarting worker
             self._terminate_proc_locked()
+            if method in _NON_IDEMPOTENT:
+                raise RustBridgeError(f"Worker communication failed during {method}: {exc}") from exc
+            # Retry once after restarting worker for idempotent methods
             proc = self._ensure_process()
             assert proc.stdin is not None and proc.stdout is not None
             try:
@@ -150,6 +171,8 @@ class RustBridge(QObject):
 
         if not line:
             self._terminate_proc_locked()
+            if method in _NON_IDEMPOTENT:
+                raise RustBridgeError(f"Worker closed stdout unexpectedly during {method}")
             proc = self._ensure_process()
             assert proc.stdin is not None and proc.stdout is not None
             proc.stdin.write(payload + "\n")
@@ -207,20 +230,35 @@ class RustBridge(QObject):
             self._poll_timer.stop()
 
     def _on_poll_tick(self) -> None:
-        if self._closing or not self.is_available():
+        if self._closing or not self.is_available() or self._lock.locked():
             return
-        try:
-            changed = self.poll_watched()
-            if changed:
-                self.dirs_changed.emit(changed)
-        except Exception:
-            pass
-        try:
-            tasks_info = self.poll_tasks()
-            if tasks_info.get("running_count", 0) > 0 or tasks_info.get("last_message"):
-                self.tasks_updated.emit(tasks_info)
-        except Exception:
-            pass
+        if getattr(self, "_poll_in_flight", False):
+            return
+        self._poll_in_flight = True
+
+        def _poll_bg() -> None:
+            try:
+                if not self._lock.acquire(blocking=False):
+                    return
+                try:
+                    changed = self._send_locked("watcher.poll", {})
+                    if changed and isinstance(changed, dict):
+                        dirs = changed.get("changed_dirs") or changed.get("dirs") or []
+                        if dirs:
+                            self.dirs_changed.emit(dirs)
+                    tasks_info = self._send_locked("tasks.poll", {})
+                    if isinstance(tasks_info, dict) and (
+                        tasks_info.get("running_count", 0) > 0 or tasks_info.get("last_message")
+                    ):
+                        self.tasks_updated.emit(tasks_info)
+                except Exception:
+                    pass
+                finally:
+                    self._lock.release()
+            finally:
+                self._poll_in_flight = False
+
+        threading.Thread(target=_poll_bg, daemon=True).start()
 
     def shutdown(self) -> None:
         self._closing = True
@@ -416,3 +454,45 @@ class RustBridge(QObject):
 
     def render_template(self, template: str, values: dict[str, str]) -> dict[str, Any]:
         return self.call("templates.render", {"template": template, "values": values})
+
+    # 9. Config & Secrets parity helpers
+    def add_remote(
+        self,
+        name: str,
+        host: str,
+        protocol: str = "sshfs",
+        remote_path: str = ".",
+        port: str | int = "",
+        vpn_name: str = "",
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        return self.call(
+            "config.add_remote",
+            {
+                "name": name,
+                "host": host,
+                "protocol": protocol,
+                "remote_path": remote_path,
+                "port": str(port) if port is not None else "",
+                "vpn_name": vpn_name,
+                "persist": persist,
+            },
+        )
+
+    def remove_remote(self, name: str, persist: bool = True) -> dict[str, Any]:
+        return self.call("config.remove_remote", {"name": name, "persist": persist})
+
+    def disconnect_all_remotes(self) -> dict[str, Any]:
+        return self.call("remote.disconnect_all", {})
+
+    def analyze_delete(self, paths: list[str | Path]) -> dict[str, Any]:
+        return self.call("fs.analyze_delete", {"paths": [str(p) for p in paths]})
+
+    def restore_trashed(self, paths: list[str | Path]) -> dict[str, Any]:
+        return self.call("fs.restore_trashed", {"paths": [str(p) for p in paths]})
+
+    def store_secret(self, account: str, secret: str, service: str = "agyfiles") -> None:
+        self.call("backup.store_secret", {"service": service, "account": account, "secret": secret})
+
+    def lookup_secret(self, account: str, service: str = "agyfiles") -> str:
+        return str(self.call("backup.lookup_secret", {"service": service, "account": account}).get("secret", ""))

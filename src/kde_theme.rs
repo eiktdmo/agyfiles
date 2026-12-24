@@ -201,27 +201,27 @@ pub fn apply_breeze_style(ctx: &egui::Context, mode: ThemeMode) {
     v.extreme_bg_color = pal.view_bg;
     v.faint_bg_color = pal.button_bg;
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 56);
-    v.selection.stroke = Stroke::new(1.0, pal.accent);
+    v.selection.stroke = Stroke::new(1.0_f32, pal.accent);
 
     let r = CornerRadius::same(3);
     v.widgets.noninteractive.bg_fill = pal.window_bg;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text);
     v.widgets.noninteractive.bg_stroke = Stroke::NONE;
     v.widgets.noninteractive.corner_radius = r;
 
     v.widgets.inactive.bg_fill = pal.button_bg;
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border);
     v.widgets.inactive.corner_radius = r;
 
     v.widgets.hovered.bg_fill = pal.button_bg;
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.text);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
     v.widgets.hovered.corner_radius = r;
 
     v.widgets.active.bg_fill = pal.accent;
-    v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    v.widgets.active.bg_stroke = Stroke::new(1.0, pal.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
     v.widgets.active.corner_radius = r;
 
     style.visuals = v;

@@ -2,9 +2,9 @@ PackageIdentifier: AgyApps.AgyFiles
 PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: AgyApps
-PublisherUrl: https://github.com/agyapps/agyfiles
+PublisherUrl: https://github.com/eiktdmo/agyfiles
 PackageName: AgyFiles
-PackageUrl: https://github.com/agyapps/agyfiles
+PackageUrl: https://github.com/eiktdmo/agyfiles
 License: MIT
 ShortDescription: Fast dual-pane file explorer with embedded terminal, Quick Look, and virtual archive browsing
 Description: >-
@@ -19,7 +19,7 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: inno
-    InstallerUrl: https://github.com/agyapps/agyfiles/releases/download/v0.1.0/AgyFiles-0.1.0-windows-x64-setup.exe
+    InstallerUrl: https://github.com/eiktdmo/agyfiles/releases/download/v0.1.0/AgyFiles-0.1.0-windows-x64-setup.exe
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     Scope: user
     UpgradeBehavior: install

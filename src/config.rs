@@ -261,10 +261,20 @@ impl AppConfig {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        match fs::read_to_string(&path) {
+        let mut cfg: Self = match fs::read_to_string(&path) {
             Ok(data) => serde_json::from_str(&data).unwrap_or_default(),
             Err(_) => Self::default(),
+        };
+        let (shared_remotes, shared_vpns) = crate::remote::load_shared_remotes();
+        for sr in shared_remotes {
+            cfg.remote_profiles.retain(|p| p.name != sr.name);
+            cfg.remote_profiles.push(sr);
         }
+        for sv in shared_vpns {
+            cfg.custom_vpns.retain(|v| v.name != sv.name);
+            cfg.custom_vpns.push(sv);
+        }
+        cfg
     }
 
     pub fn save(&self) {
@@ -276,5 +286,6 @@ impl AppConfig {
                 let _ = fs::write(path, json);
             }
         }
+        crate::remote::save_shared_remotes(&self.remote_profiles, &self.custom_vpns);
     }
 }

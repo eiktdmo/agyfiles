@@ -225,7 +225,10 @@ fn load_molecule_preview(path: &Path, ext: &str, size: u64) -> PreviewContent {
 }
 
 fn load_pdf_preview(path: &Path, size: u64) -> Option<PreviewContent> {
-    let tmp_base = std::env::temp_dir().join(format!("agyfiles_pdf_{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PDF_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PDF_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_base = std::env::temp_dir().join(format!("agyfiles_pdf_{}_{}", std::process::id(), seq));
     let status = Command::new("pdftoppm")
         .args(["-png", "-f", "1", "-l", "1", "-r", "120", "-singlefile"])
         .arg(path)
@@ -254,7 +257,11 @@ fn load_pdf_preview(path: &Path, size: u64) -> Option<PreviewContent> {
         let mut text = String::from_utf8_lossy(&out.stdout).to_string();
         let truncated = text.len() > MAX_TEXT_BYTES;
         if truncated {
-            text.truncate(MAX_TEXT_BYTES);
+            let mut end = MAX_TEXT_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
         }
         return Some(PreviewContent::Text {
             path: path.to_path_buf(),
