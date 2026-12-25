@@ -32,12 +32,13 @@ pub struct GitDirInfo {
     pub statuses: HashMap<PathBuf, GitFileState>,
 }
 
-/// Safeguard: avoid running `git status` on slow SSHFS/FTP/GVFS/NFS/Lustre network mounts.
+/// Safeguard: avoid running `git status` on slow SSHFS/FTP/GVFS/KIO-Fuse/NFS/Lustre network mounts.
 pub fn is_remote_mount(dir: &Path) -> bool {
     let s = dir.to_string_lossy();
     if dir.starts_with(crate::remote::mount_base_dir())
         || s.contains("/agyfiles_mounts/")
         || (s.starts_with("/run/user/") && s.contains("/gvfs/"))
+        || (s.starts_with("/run/user/") && s.contains("/kio-fuse-"))
     {
         return true;
     }
@@ -81,6 +82,11 @@ fn is_remote_mount_in_proc_mounts(dir: &Path, proc_mounts: &str) -> bool {
             | "fuse.curlftpfs"
             | "fuse.s3fs"
             | "fuse.rclone"
+            | "fuse.kio-fuse"
+            | "fuse.ifuse"
+            | "fuse.gvfsd-fuse"
+            | "fuse.jmtpfs"
+            | "fuse.simple-mtpfs"
             | "nfs"
             | "nfs4"
             | "cifs"
@@ -179,7 +185,33 @@ mod tests {
     fn test_is_remote_mount() {
         assert!(is_remote_mount(Path::new("/home/u/.cache/agyfiles_mounts/work")));
         assert!(is_remote_mount(Path::new("/run/user/1000/gvfs/sftp:host=x")));
+        assert!(is_remote_mount(Path::new("/run/user/1000/kio-fuse-abc123/afc/00008110/DCIM")));
         assert!(!is_remote_mount(Path::new("/home/u/Programs/agyfiles")));
+    }
+
+    #[test]
+    fn test_is_remote_mount_in_proc_mounts_fuse_devices() {
+        let mock = "\
+kio-fuse /run/user/1000/kio-fuse-abc fuse.kio-fuse rw,nosuid,nodev 0 0\n\
+ifuse /home/u/.cache/agyfiles_mounts/devices/iphone fuse.ifuse rw,nosuid,nodev 0 0\n\
+gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw,nosuid,nodev 0 0\n\
+/dev/nvme0n1p2 /home ext4 rw,relatime 0 0\n";
+        assert!(is_remote_mount_in_proc_mounts(
+            Path::new("/run/user/1000/kio-fuse-abc/afc/udid/DCIM"),
+            mock
+        ));
+        assert!(is_remote_mount_in_proc_mounts(
+            Path::new("/home/u/.cache/agyfiles_mounts/devices/iphone/DCIM"),
+            mock
+        ));
+        assert!(is_remote_mount_in_proc_mounts(
+            Path::new("/run/user/1000/gvfs/afc:host=udid/DCIM"),
+            mock
+        ));
+        assert!(!is_remote_mount_in_proc_mounts(
+            Path::new("/home/u/Pictures"),
+            mock
+        ));
     }
 
     #[test]

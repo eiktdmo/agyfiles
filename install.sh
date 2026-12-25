@@ -8,20 +8,57 @@ ICON_DST="$HOME/.local/share/icons/hicolor/256x256/apps/agyfiles.png"
 ICON_ID_DST="$HOME/.local/share/icons/hicolor/256x256/apps/org.agyapps.AgyFiles.png"
 DESKTOP_DST="$HOME/.local/share/applications/agyfiles.desktop"
 
-if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$BIN_DST" "$ICON_DST" "$ICON_ID_DST" "$DESKTOP_DST"
-    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
-    command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
-    echo "Uninstalled AgyFiles."
-    exit 0
-fi
+WITH_EGUI=0
+for arg in "$@"; do
+    case "$arg" in
+        --uninstall)
+            rm -f "$BIN_DST" "$ICON_DST" "$ICON_ID_DST" "$DESKTOP_DST"
+            if [ "$(uname -s)" = "Linux" ]; then
+                command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+                command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
+            fi
+            echo "Uninstalled AgyFiles."
+            exit 0
+            ;;
+        --egui)
+            WITH_EGUI=1
+            ;;
+    esac
+done
 
 echo "Building AgyFiles (release)..."
-(cd "$APP_DIR" && cargo build --release)
+if [ "$WITH_EGUI" -eq 1 ]; then
+    (cd "$APP_DIR" && cargo build --release --features egui-ui)
+else
+    (cd "$APP_DIR" && cargo build --release)
+fi
 
-mkdir -p "$HOME/.local/bin" \
-         "$HOME/.local/share/icons/hicolor/256x256/apps" \
-         "$HOME/.local/share/applications"
+has_pyqt6() {
+    local cand
+    for cand in "${AGYFILES_PYTHON:-/usr/bin/python3}" "$(command -v python3 || true)" "$APP_DIR/.venv/bin/python"; do
+        if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c "import PyQt6" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+if ! has_pyqt6; then
+    echo "PyQt6 not found — provisioning local .venv..."
+    if command -v uv >/dev/null 2>&1; then
+        uv venv --python 3.12 "$APP_DIR/.venv"
+        uv pip install --python "$APP_DIR/.venv/bin/python" PyQt6
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -m venv "$APP_DIR/.venv"
+        "$APP_DIR/.venv/bin/pip" install --upgrade pip >/dev/null 2>&1 || true
+        "$APP_DIR/.venv/bin/pip" install PyQt6
+    else
+        echo "[NOTICE] Python 3 not found; building egui fallback UI..."
+        (cd "$APP_DIR" && cargo build --release --features egui-ui)
+    fi
+fi
+
+mkdir -p "$HOME/.local/bin"
 
 rm -f "$BIN_DST"
 cat > "$BIN_DST" <<EOF
@@ -37,23 +74,27 @@ case "\${1:-}" in
     ;;
 esac
 
-PY_BIN="\${AGYFILES_PYTHON:-/usr/bin/python3}"
-if ! command -v "\$PY_BIN" >/dev/null 2>&1; then
-  PY_BIN="\$(command -v python3 || true)"
-fi
-
-if [ -n "\$PY_BIN" ] && "\$PY_BIN" -c "import PyQt6" >/dev/null 2>&1; then
-  export QT_QPA_PLATFORMTHEME="\${QT_QPA_PLATFORMTHEME:-kde}"
-  exec "\$PY_BIN" "$APP_DIR/qt_ui/agyfiles_qt.py" "\$@"
-fi
+for PY_BIN in "\${AGYFILES_PYTHON:-/usr/bin/python3}" "\$(command -v python3 || true)" "$APP_DIR/.venv/bin/python"; do
+  if [ -n "\$PY_BIN" ] && [ -x "\$PY_BIN" ] && "\$PY_BIN" -c "import PyQt6" >/dev/null 2>&1; then
+    if [ "\$(uname -s)" = "Linux" ]; then
+      export QT_QPA_PLATFORMTHEME="\${QT_QPA_PLATFORMTHEME:-kde}"
+    fi
+    exec "\$PY_BIN" "$APP_DIR/qt_ui/agyfiles_qt.py" "\$@"
+  fi
+done
 
 exec "$BIN_SRC" "\$@"
 EOF
 
-cp "$APP_DIR/assets/icon-256.png" "$ICON_DST"
-cp "$APP_DIR/assets/icon-256.png" "$ICON_ID_DST"
+chmod +x "$BIN_SRC" "$BIN_DST"
 
-cat > "$DESKTOP_DST" <<EOF
+if [ "$(uname -s)" = "Linux" ]; then
+    mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps" \
+             "$HOME/.local/share/applications"
+    cp "$APP_DIR/assets/icon-256.png" "$ICON_DST"
+    cp "$APP_DIR/assets/icon-256.png" "$ICON_ID_DST"
+
+    cat > "$DESKTOP_DST" <<EOF
 [Desktop Entry]
 Type=Application
 Version=1.5
@@ -69,12 +110,14 @@ Categories=System;FileTools;FileManager;Qt;
 MimeType=inode/directory;
 EOF
 
-chmod +x "$BIN_SRC" "$BIN_DST"
-chmod 644 "$DESKTOP_DST"
-command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
-command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
+    chmod 644 "$DESKTOP_DST"
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+    command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
+fi
 
 echo "Installed AgyFiles ($(du -sh "$BIN_SRC" | cut -f1)):"
 echo "  CLI     : $BIN_DST"
-echo "  Icon    : $ICON_DST"
-echo "  Launcher: $DESKTOP_DST"
+if [ "$(uname -s)" = "Linux" ]; then
+    echo "  Icon    : $ICON_DST"
+    echo "  Launcher: $DESKTOP_DST"
+fi

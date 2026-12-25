@@ -346,6 +346,20 @@ class LfKeyFilter(QObject):
         if self._in_text_input():
             return False
 
+        # Always let Qt handle native Shift+Arrow / Shift+Home / Shift+End region selection
+        _nav_keys = (
+            Qt.Key.Key_Left,
+            Qt.Key.Key_Right,
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+            Qt.Key.Key_Home,
+            Qt.Key.Key_End,
+            Qt.Key.Key_PageUp,
+            Qt.Key.Key_PageDown,
+        )
+        if shift and not ctrl and not alt and key in _nav_keys:
+            return False
+
         # Fast-path Ctrl+X 3 chord
         if self._pending_chord == "ctrl+x" and (text == "3" or key == Qt.Key.Key_3):
             self._pending_chord = ""
@@ -466,7 +480,11 @@ class LfKeyFilter(QObject):
             if key == Qt.Key.Key_Delete:
                 self.win._delete_selected(permanent=shift)
                 return True
-            if key in (Qt.Key.Key_Backspace, Qt.Key.Key_Left) or text == "h":
+            if (
+                key == Qt.Key.Key_Backspace
+                or (not shift and text == "h")
+                or (not shift and key == Qt.Key.Key_Left and pane.view_mode not in ("icons", "compact"))
+            ):
                 pane.go_up()
                 return True
             if text == "j":
@@ -475,7 +493,10 @@ class LfKeyFilter(QObject):
             if text == "k":
                 self.win._move_cursor(-1)
                 return True
-            if text == "l" or key == Qt.Key.Key_Right:
+            if (
+                (not shift and text == "l")
+                or (not shift and key == Qt.Key.Key_Right and pane.view_mode not in ("icons", "compact"))
+            ):
                 idx = pane.active_view().currentIndex()
                 if idx.isValid():
                     pane._on_model_activated(idx)

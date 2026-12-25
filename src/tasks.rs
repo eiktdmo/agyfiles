@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "egui-ui"), allow(dead_code))]
 use crate::fs_ops::{compress_to_tar_gz, copy_dir_recursive, extract_archive};
 use std::collections::HashMap;
 use std::fs;
@@ -44,10 +45,15 @@ pub struct TaskManager {
     cancel_flags: HashMap<u64, Arc<AtomicBool>>,
     tx: Sender<TaskUpdate>,
     rx: Receiver<TaskUpdate>,
+    notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl TaskManager {
     pub fn new() -> Self {
+        Self::with_notifier(None)
+    }
+
+    pub fn with_notifier(notifier: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             next_id: 1,
@@ -55,6 +61,7 @@ impl TaskManager {
             cancel_flags: HashMap::new(),
             tx,
             rx,
+            notifier,
         }
     }
 
@@ -144,6 +151,13 @@ impl TaskManager {
         (id, cancel, self.tx.clone())
     }
 
+    fn send_update(tx: &Sender<TaskUpdate>, notifier: &Option<Arc<dyn Fn() + Send + Sync>>, upd: TaskUpdate) {
+        let _ = tx.send(upd);
+        if let Some(ref cb) = notifier {
+            cb();
+        }
+    }
+
     pub fn spawn_copy_or_move(
         &mut self,
         sources: Vec<PathBuf>,
@@ -154,13 +168,15 @@ impl TaskManager {
         let verb = if is_move { "Move" } else { "Copy" };
         let label = format!("{} {} item(s) → {}", verb, sources.len(), dest_dir.display());
         let (id, cancel, tx) = self.register_task(label, sources.len());
+        let notifier = self.notifier.clone();
         let total = sources.len();
 
         thread::spawn(move || {
             let mut ok = 0usize;
+            let mut remove_warnings = 0usize;
             for (idx, src) in sources.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(TaskUpdate::Finished {
+                    Self::send_update(&tx, &notifier, TaskUpdate::Finished {
                         id,
                         status: TaskStatus::Cancelled,
                     });
@@ -170,7 +186,7 @@ impl TaskManager {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "item".into());
-                let _ = tx.send(TaskUpdate::Progress {
+                Self::send_update(&tx, &notifier, TaskUpdate::Progress {
                     id,
                     done: idx,
                     total,
@@ -218,9 +234,19 @@ impl TaskManager {
                             };
                             if r.is_ok() {
                                 if is_dir {
-                                    let _ = fs::remove_dir_all(src);
+                                    if fs::remove_dir_all(src).is_err() {
+                                        remove_warnings += 1;
+                                    }
                                 } else {
-                                    let _ = fs::remove_file(src);
+                                    let src_len = meta.as_ref().map(|m| m.len()).ok();
+                                    let dst_len = fs::metadata(&dst).map(|m| m.len()).ok();
+                                    if src_len.is_none() || src_len == dst_len {
+                                        if fs::remove_file(src).is_err() {
+                                            remove_warnings += 1;
+                                        }
+                                    } else {
+                                        remove_warnings += 1;
+                                    }
                                 }
                             }
                             r
@@ -244,7 +270,7 @@ impl TaskManager {
                 };
 
                 if let Err(e) = res {
-                    let _ = tx.send(TaskUpdate::Finished {
+                    Self::send_update(&tx, &notifier, TaskUpdate::Finished {
                         id,
                         status: TaskStatus::Failed(format!("{} failed on {}: {}", verb, name, e)),
                     });
@@ -252,15 +278,23 @@ impl TaskManager {
                 }
                 ok += 1;
             }
-            let _ = tx.send(TaskUpdate::Progress {
+            Self::send_update(&tx, &notifier, TaskUpdate::Progress {
                 id,
                 done: total,
                 total,
                 current_item: String::new(),
             });
-            let _ = tx.send(TaskUpdate::Finished {
+            let summary = if remove_warnings > 0 {
+                format!(
+                    "{} {} item(s) ({} source file(s) could not be deleted from device)",
+                    verb, ok, remove_warnings
+                )
+            } else {
+                format!("{} {} item(s)", verb, ok)
+            };
+            Self::send_update(&tx, &notifier, TaskUpdate::Finished {
                 id,
-                status: TaskStatus::Completed(format!("{} {} item(s)", verb, ok)),
+                status: TaskStatus::Completed(summary),
             });
         });
 
@@ -273,12 +307,13 @@ impl TaskManager {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "archive".into());
         let (id, _cancel, tx) = self.register_task(format!("Extract {}", name), 1);
+        let notifier = self.notifier.clone();
         thread::spawn(move || {
             let status = match extract_archive(&archive_path) {
                 Ok(m) => TaskStatus::Completed(m),
                 Err(e) => TaskStatus::Failed(e),
             };
-            let _ = tx.send(TaskUpdate::Finished { id, status });
+            Self::send_update(&tx, &notifier, TaskUpdate::Finished { id, status });
         });
         id
     }
@@ -286,12 +321,13 @@ impl TaskManager {
     pub fn spawn_compress(&mut self, sources: Vec<PathBuf>, dest_dir: PathBuf) -> u64 {
         let (id, _cancel, tx) =
             self.register_task(format!("Compress {} item(s)", sources.len()), 1);
+        let notifier = self.notifier.clone();
         thread::spawn(move || {
             let status = match compress_to_tar_gz(&sources, &dest_dir) {
                 Ok(m) => TaskStatus::Completed(m),
                 Err(e) => TaskStatus::Failed(e),
             };
-            let _ = tx.send(TaskUpdate::Finished { id, status });
+            Self::send_update(&tx, &notifier, TaskUpdate::Finished { id, status });
         });
         id
     }
@@ -353,6 +389,42 @@ mod tests {
         }
         assert_eq!(tm.running_count(), 0);
         assert!(dst_dir.join("a.txt").exists());
+        assert!(matches!(
+            tm.snapshots().iter().find(|t| t.id == id).unwrap().status,
+            TaskStatus::Completed(_)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_async_move_preserves_content() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("agyfiles_move_{}", nanos));
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let f1 = src_dir.join("photo.jpg");
+        let payload = b"JPEG_TEST_PAYLOAD_1234567890";
+        fs::write(&f1, payload).unwrap();
+
+        let mut tm = TaskManager::new();
+        let id = tm.spawn_copy_or_move(vec![f1.clone()], dst_dir.clone(), true, false);
+        assert_eq!(tm.running_count(), 1);
+
+        for _ in 0..50 {
+            if tm.poll().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(tm.running_count(), 0);
+        assert!(!f1.exists());
+        assert_eq!(fs::read(dst_dir.join("photo.jpg")).unwrap(), payload);
         assert!(matches!(
             tm.snapshots().iter().find(|t| t.id == id).unwrap().status,
             TaskStatus::Completed(_)

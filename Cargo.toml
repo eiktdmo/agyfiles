@@ -4,8 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "Fast, KDE-styled Linux file explorer integrated with agemacs, agymol, and glint"
 
+[features]
+default = []
+egui-ui = ["dep:eframe", "dep:rfd"]
+
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 ignore = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -19,10 +23,10 @@ notify = "6"
 regex = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "async-std"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-rfd = "0.15"
+rfd = { version = "0.15", optional = true }
 
 [profile.release]
 opt-level = "z"

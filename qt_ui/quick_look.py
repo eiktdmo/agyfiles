@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtCore import Qt, QSize, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QIcon, QPixmap, QSyntaxHighlighter, QTextCharFormat
 from PyQt6.QtWidgets import (
     QDialog,
@@ -24,7 +24,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from views import is_virtual_archive_path, parse_virtual_archive_path, read_archive_member_bytes
+from views import (
+    IMAGE_EXTS,
+    is_virtual_archive_path,
+    load_oriented_pixmap,
+    parse_virtual_archive_path,
+    read_archive_member_bytes,
+)
 
 try:
     import pypdfium2 as pdfium  # type: ignore
@@ -32,7 +38,6 @@ try:
 except ImportError:
     HAS_PYPDFIUM2 = False
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
 MOLECULE_EXTS = {".xyz", ".pdb", ".cif", ".mol2", ".mol", ".sdf", ".molden", ".cube"}
 MARKDOWN_EXTS = {".md", ".markdown"}
 
@@ -228,17 +233,27 @@ class CodeHighlighter(QSyntaxHighlighter):
 class QuickLookDialog(QDialog):
     """Modal Space Quick Look dialog for images, PDFs, code, Markdown, and molecules."""
 
+    toggle_select_requested = pyqtSignal(str)
+    delete_requested = pyqtSignal(str)
+
     def __init__(
         self,
         target: str | Path,
         mol_cmd: str = "agymol",
         dark: bool = True,
         parent: Optional[QWidget] = None,
+        siblings: Optional[list[str]] = None,
     ) -> None:
         super().__init__(parent)
         self.target_str = str(target)
         self.mol_cmd = mol_cmd
         self.dark = dark
+        self._siblings: list[str] = list(siblings) if siblings else [self.target_str]
+        try:
+            self._sibling_idx = self._siblings.index(self.target_str)
+        except ValueError:
+            self._siblings.insert(0, self.target_str)
+            self._sibling_idx = 0
         self._pdf_page = 1
         self._pdf_total_pages: Optional[int] = None
         self._temp_pdf_path: Optional[Path] = None
@@ -314,17 +329,91 @@ class QuickLookDialog(QDialog):
         self.stack.addWidget(code_page)
 
         btn_row = QHBoxLayout()
+        self._btn_prev_item = QPushButton("← Prev")
+        self._btn_next_item = QPushButton("Next →")
+        self._lbl_sibling = QLabel("")
+        self._btn_toggle_sel = QPushButton("Toggle Select (M)")
+        self._btn_del_item = QPushButton("Delete (Del)")
+        self._btn_prev_item.clicked.connect(lambda: self._step_sibling(-1))
+        self._btn_next_item.clicked.connect(lambda: self._step_sibling(1))
+        self._btn_toggle_sel.clicked.connect(lambda: self.toggle_select_requested.emit(self.target_str))
+        self._btn_del_item.clicked.connect(self._request_delete_current)
+        btn_row.addWidget(self._btn_prev_item)
+        btn_row.addWidget(self._btn_next_item)
+        btn_row.addWidget(self._lbl_sibling)
         btn_row.addStretch(1)
+        btn_row.addWidget(self._btn_toggle_sel)
+        btn_row.addWidget(self._btn_del_item)
         btn_close = QPushButton("Close (Esc / Space)")
         btn_close.clicked.connect(self.accept)
         btn_row.addWidget(btn_close)
         vbox.addLayout(btn_row)
 
+        self._update_sibling_controls()
+        self._load_target()
+
+    def _update_sibling_controls(self) -> None:
+        multi = len(self._siblings) > 1
+        self._btn_prev_item.setVisible(multi)
+        self._btn_next_item.setVisible(multi)
+        self._lbl_sibling.setVisible(multi)
+        if multi:
+            self._lbl_sibling.setText(f"{self._sibling_idx + 1} / {len(self._siblings)}")
+            self._btn_prev_item.setEnabled(self._sibling_idx > 0)
+            self._btn_next_item.setEnabled(self._sibling_idx + 1 < len(self._siblings))
+        self._btn_toggle_sel.setVisible(multi)
+        self._btn_del_item.setVisible(multi)
+
+    def _step_sibling(self, delta: int) -> None:
+        if len(self._siblings) <= 1:
+            return
+        nxt = max(0, min(len(self._siblings) - 1, self._sibling_idx + delta))
+        if nxt == self._sibling_idx:
+            return
+        self._sibling_idx = nxt
+        self.target_str = self._siblings[nxt]
+        self.setWindowTitle(f"Quick Look — {self._display_name()}")
+        self.lbl_header.setText(self._display_name())
+        self.pdf_nav.hide()
+        self.mol_banner.hide()
+        self._update_sibling_controls()
+        self._load_target()
+
+    def _request_delete_current(self) -> None:
+        cur = self.target_str
+        self.delete_requested.emit(cur)
+        if cur in self._siblings:
+            self._siblings.remove(cur)
+        if not self._siblings:
+            self.accept()
+            return
+        self._sibling_idx = min(self._sibling_idx, len(self._siblings) - 1)
+        self.target_str = self._siblings[self._sibling_idx]
+        self.setWindowTitle(f"Quick Look — {self._display_name()}")
+        self.lbl_header.setText(self._display_name())
+        self._update_sibling_controls()
         self._load_target()
 
     def keyPressEvent(self, event) -> None:
-        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Escape):
+        k = event.key()
+        if k in (Qt.Key.Key_Space, Qt.Key.Key_Escape):
             self.accept()
+            event.accept()
+            return
+        if k == Qt.Key.Key_Left and len(self._siblings) > 1:
+            self._step_sibling(-1)
+            event.accept()
+            return
+        if k == Qt.Key.Key_Right and len(self._siblings) > 1:
+            self._step_sibling(1)
+            event.accept()
+            return
+        if k == Qt.Key.Key_M and len(self._siblings) > 1:
+            self.toggle_select_requested.emit(self.target_str)
+            event.accept()
+            return
+        if k == Qt.Key.Key_Delete and len(self._siblings) > 1:
+            self._request_delete_current()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -369,20 +458,20 @@ class QuickLookDialog(QDialog):
             return
 
         if ext in IMAGE_EXTS:
-            pix = QPixmap()
             if is_virtual_archive_path(self.target_str):
+                pix = QPixmap()
                 pix.loadFromData(self._read_bytes(10_000_000))
-            else:
-                pix.load(self.target_str)
-            if not pix.isNull():
-                self.lbl_meta.setText(f"Image • {pix.width()}×{pix.height()} px")
-                self.img_label.setPixmap(
-                    pix.scaled(
+                if not pix.isNull():
+                    pix = pix.scaled(
                         QSize(720, 460),
                         Qt.AspectRatioMode.KeepAspectRatio,
                         Qt.TransformationMode.SmoothTransformation,
                     )
-                )
+            else:
+                pix = load_oriented_pixmap(self.target_str, 720, 460)
+            if not pix.isNull():
+                self.lbl_meta.setText(f"Image • {pix.width()}×{pix.height()} px")
+                self.img_label.setPixmap(pix)
                 self.stack.setCurrentIndex(0)
                 return
 

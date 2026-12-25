@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "egui-ui"), allow(dead_code))]
 use regex::{Regex, RegexBuilder};
 use std::collections::{HashMap, HashSet};
 use std::fs;

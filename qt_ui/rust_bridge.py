@@ -73,6 +73,10 @@ class RustBridge(QObject):
     def __init__(self, parent: Optional[QObject] = None, auto_start: bool = True) -> None:
         super().__init__(parent)
         self._lock = threading.Lock()
+        self._resp_lock = threading.Lock()
+        self._pending: dict[int, tuple[threading.Event, list[Any]]] = {}
+        self._reader_thread: Optional[threading.Thread] = None
+        self._events_subscribed = False
         self._proc: Optional[subprocess.Popen[str]] = None
         self._next_id = 1
         self._closing = False
@@ -128,8 +132,18 @@ class RustBridge(QObject):
             bufsize=1,
             creationflags=creationflags,
         )
+        proc_ref = self._proc
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop, args=(proc_ref,), daemon=True
+        )
+        self._reader_thread.start()
         if was_started_before:
-            # Re-register watched directories after an unexpected worker restart
+            # Re-register event subscription & watched directories after restart
+            if self._events_subscribed:
+                try:
+                    self._send_locked("events.subscribe", {"enabled": True})
+                except Exception:
+                    pass
             if self._watched_dirs:
                 try:
                     self._send_locked("watcher.watch", {"dirs": self._watched_dirs})
@@ -137,6 +151,53 @@ class RustBridge(QObject):
                     pass
             self.worker_restarted.emit()
         return self._proc
+
+    def _reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        stdout = proc.stdout
+        if stdout is None:
+            return
+        try:
+            for line in stdout:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                ev_name = msg.get("event")
+                if ev_name == "dirs_changed":
+                    dirs = msg.get("dirs") or []
+                    if dirs:
+                        try:
+                            self.dirs_changed.emit(dirs)
+                        except RuntimeError:
+                            return
+                elif ev_name == "tasks_updated":
+                    data = msg.get("data") or {}
+                    if isinstance(data, dict):
+                        try:
+                            self.tasks_updated.emit(data)
+                        except RuntimeError:
+                            return
+                elif "id" in msg:
+                    req_id = msg.get("id")
+                    with self._resp_lock:
+                        waiter = self._pending.get(req_id)
+                        if waiter is not None:
+                            ev, box = waiter
+                            box.append(msg)
+                            ev.set()
+        except Exception:
+            pass
+        finally:
+            with self._resp_lock:
+                for ev, box in list(self._pending.values()):
+                    if not box:
+                        box.append(None)
+                    ev.set()
 
     def _send_locked(self, method: str, params: Optional[dict[str, Any]] = None) -> Any:
         proc = self._ensure_process()
@@ -151,41 +212,57 @@ class RustBridge(QObject):
             "tasks.start_move",
             "remote.rsync",
         }
+        ev = threading.Event()
+        box: list[Any] = []
+        with self._resp_lock:
+            self._pending[req_id] = (ev, box)
         try:
             proc.stdin.write(payload + "\n")
             proc.stdin.flush()
-            line = proc.stdout.readline()
+            ev.wait(timeout=30.0)
         except (BrokenPipeError, OSError) as exc:
+            with self._resp_lock:
+                self._pending.pop(req_id, None)
             self._terminate_proc_locked()
             if method in _NON_IDEMPOTENT:
                 raise RustBridgeError(f"Worker communication failed during {method}: {exc}") from exc
-            # Retry once after restarting worker for idempotent methods
-            proc = self._ensure_process()
-            assert proc.stdin is not None and proc.stdout is not None
-            try:
-                proc.stdin.write(payload + "\n")
-                proc.stdin.flush()
-                line = proc.stdout.readline()
-            except Exception as exc2:
-                raise RustBridgeError(f"Worker communication failed: {exc2}") from exc
+            return self._retry_once_locked(payload, req_id, method, exc)
+        finally:
+            with self._resp_lock:
+                self._pending.pop(req_id, None)
 
-        if not line:
+        resp = box[0] if box else None
+        if resp is None:
             self._terminate_proc_locked()
             if method in _NON_IDEMPOTENT:
                 raise RustBridgeError(f"Worker closed stdout unexpectedly during {method}")
-            proc = self._ensure_process()
-            assert proc.stdin is not None and proc.stdout is not None
+            return self._retry_once_locked(payload, req_id, method, None)
+
+        if not resp.get("ok", False):
+            raise RustBridgeError(resp.get("error") or f"RPC error in {method}")
+        return resp.get("result")
+
+    def _retry_once_locked(
+        self, payload: str, req_id: int, method: str, prev_exc: Optional[Exception]
+    ) -> Any:
+        proc = self._ensure_process()
+        assert proc.stdin is not None
+        ev = threading.Event()
+        box: list[Any] = []
+        with self._resp_lock:
+            self._pending[req_id] = (ev, box)
+        try:
             proc.stdin.write(payload + "\n")
             proc.stdin.flush()
-            line = proc.stdout.readline()
-            if not line:
-                raise RustBridgeError("Worker closed stdout unexpectedly")
-
-        try:
-            resp = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise RustBridgeError(f"Invalid JSON from worker: {exc}") from exc
-
+            ev.wait(timeout=30.0)
+        except Exception as exc2:
+            raise RustBridgeError(f"Worker communication failed: {exc2}") from prev_exc
+        finally:
+            with self._resp_lock:
+                self._pending.pop(req_id, None)
+        resp = box[0] if box else None
+        if resp is None:
+            raise RustBridgeError("Worker closed stdout unexpectedly")
         if not resp.get("ok", False):
             raise RustBridgeError(resp.get("error") or f"RPC error in {method}")
         return resp.get("result")
@@ -221,13 +298,25 @@ class RustBridge(QObject):
                     pass
 
     def start_polling(self, interval_ms: int = 400) -> None:
-        self._poll_timer.setInterval(max(150, interval_ms))
-        if not self._poll_timer.isActive():
-            self._poll_timer.start()
-
-    def stop_polling(self) -> None:
+        """Enable event-driven push notifications from the Rust worker (0% idle CPU)."""
+        self._events_subscribed = True
         if self._poll_timer.isActive():
             self._poll_timer.stop()
+        if self.is_available():
+            try:
+                self.call("events.subscribe", {"enabled": True})
+            except Exception:
+                pass
+
+    def stop_polling(self) -> None:
+        self._events_subscribed = False
+        if self._poll_timer.isActive():
+            self._poll_timer.stop()
+        if self.is_running():
+            try:
+                self.call("events.subscribe", {"enabled": False})
+            except Exception:
+                pass
 
     def _on_poll_tick(self) -> None:
         if self._closing or not self.is_available() or self._lock.locked():
@@ -265,6 +354,11 @@ class RustBridge(QObject):
         self.stop_polling()
         with self._lock:
             self._terminate_proc_locked()
+        with self._resp_lock:
+            for ev, box in list(self._pending.values()):
+                if not box:
+                    box.append(None)
+                ev.set()
 
     # ---- High-level engine helpers ----
 

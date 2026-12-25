@@ -1,7 +1,39 @@
+#![cfg_attr(not(feature = "egui-ui"), allow(dead_code))]
+#[cfg(feature = "egui-ui")]
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke};
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(feature = "egui-ui")]
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+impl Rgb {
+    pub const fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self(r, g, b)
+    }
+
+    pub const fn r(self) -> u8 {
+        self.0
+    }
+
+    pub const fn g(self) -> u8 {
+        self.1
+    }
+
+    pub const fn b(self) -> u8 {
+        self.2
+    }
+
+    #[cfg(feature = "egui-ui")]
+    pub fn to_color32(self) -> Color32 {
+        Color32::from_rgb(self.0, self.1, self.2)
+    }
+}
+
+#[cfg(not(feature = "egui-ui"))]
+type Color32 = Rgb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -150,6 +182,7 @@ pub fn load_kde_palette() -> Option<KdePalette> {
     Some(parse_kdeglobals_str(&content))
 }
 
+#[cfg(feature = "egui-ui")]
 pub fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let prop_candidates: &[(&str, &str)] = &[
@@ -187,6 +220,7 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+#[cfg(feature = "egui-ui")]
 pub fn apply_breeze_style(ctx: &egui::Context, mode: ThemeMode) {
     let pal = match mode {
         ThemeMode::SystemKde => load_kde_palette().unwrap_or_else(KdePalette::breeze_dark),

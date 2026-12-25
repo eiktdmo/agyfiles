@@ -1,6 +1,7 @@
 param(
     [switch]$Uninstall,
-    [switch]$SkipUv
+    [switch]$SkipUv,
+    [switch]$WithEgui
 )
 $ErrorActionPreference = "Stop"
 
@@ -29,7 +30,16 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 }
 
 Set-Location $AppDir
-cargo build --release
+$HasPythonRuntime = (-not $SkipUv) -and (
+    (Get-Command uv -ErrorAction SilentlyContinue) -or
+    (Get-Command py -ErrorAction SilentlyContinue) -or
+    (Get-Command python -ErrorAction SilentlyContinue)
+)
+if ($WithEgui -or (-not $HasPythonRuntime)) {
+    cargo build --release --features egui-ui
+} else {
+    cargo build --release
+}
 
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallRoot "bin"), (Join-Path $InstallRoot "qt_ui"), (Join-Path $InstallRoot "assets"), $BinDir | Out-Null
 Copy-Item -Force (Join-Path $AppDir "target\release\agyfiles.exe") $RustExeDst

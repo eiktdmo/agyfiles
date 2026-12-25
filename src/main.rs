@@ -1,5 +1,7 @@
+#[cfg(feature = "egui-ui")]
 mod app;
 mod archives;
+#[cfg(feature = "egui-ui")]
 mod breeze_icons;
 mod bulk_rename;
 mod cmd_templates;
@@ -9,26 +11,35 @@ mod console_highlight;
 mod dir_sync;
 mod fs_ops;
 mod git_status;
+#[cfg(any(feature = "egui-ui", test))]
 mod glob_select;
 mod kde_theme;
+#[cfg(any(feature = "egui-ui", test))]
 mod preview;
+#[cfg(any(feature = "egui-ui", test))]
 mod quick_jump;
 mod remote;
 mod remote_edit;
 mod rpc;
+#[cfg(any(feature = "egui-ui", test))]
 mod search;
 mod session_backup;
 mod smart_clean;
+#[cfg(feature = "egui-ui")]
 mod syntax;
 mod tasks;
 mod thumbnails;
 mod undo;
 mod watcher;
 
+#[cfg(feature = "egui-ui")]
 use app::AgyFilesApp;
+#[cfg(feature = "egui-ui")]
 use eframe::egui;
+#[cfg(feature = "egui-ui")]
 use std::path::PathBuf;
 
+#[cfg(feature = "egui-ui")]
 fn load_app_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../assets/icon-64.png");
     let img = image::load_from_memory(bytes).ok()?.into_rgba8();
@@ -40,6 +51,21 @@ fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
+#[cfg(not(feature = "egui-ui"))]
+fn main() {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--worker" {
+            std::process::exit(rpc::run_worker());
+        }
+    }
+    eprintln!(
+        "agyfiles worker binary built without legacy egui UI. Launch the native Qt6 UI via ~/.local/bin/agyfiles (or rebuild with --features egui-ui)."
+    );
+    std::process::exit(1);
+}
+
+#[cfg(feature = "egui-ui")]
 fn main() -> eframe::Result<()> {
     let mut initial_dir: Option<PathBuf> = None;
     let mut last_dir_file: Option<PathBuf> = None;

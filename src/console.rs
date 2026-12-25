@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "egui-ui"), allow(dead_code))]
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

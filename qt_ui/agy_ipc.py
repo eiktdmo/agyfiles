@@ -22,6 +22,8 @@ AGEMACS_IPC = "agemacs_companion_ipc"
 AGYMOLDEN_IPC = "agymolden_companion_ipc"
 AGYDESK_IPC = "agydesk_companion_ipc"
 AGYFILES_IPC = "agyfiles_companion_ipc"
+AGYPDF_IPC = "agypdf_companion_ipc"
+AGYOPS_IPC = "agyops_companion_ipc"
 
 _AGYAPPS_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -156,6 +158,14 @@ def resolve_app_cmd(app_name: str, configured: str = "") -> list[str]:
         script = _AGYAPPS_ROOT / "agyfiles" / "qt_ui" / "agyfiles_qt.py"
         if script.is_file():
             return [sys.executable, str(script)]
+    elif app_name == "agypdf":
+        venv_bin = _AGYAPPS_ROOT / "agypdf" / ".venv" / "bin" / "agypdf"
+        if venv_bin.is_file():
+            return [str(venv_bin)]
+    elif app_name == "agyops":
+        venv_bin = _AGYAPPS_ROOT / "agyops" / ".venv" / "bin" / "agyops"
+        if venv_bin.is_file():
+            return [str(venv_bin)]
 
     return [cand or app_name]
 
@@ -222,5 +232,24 @@ def reveal_in_agyfiles(path: str, configured_cmd: str = "agyfiles") -> str:
         return "ipc"
     target_dir = str(p if p.is_dir() else p.parent)
     cmd = resolve_app_cmd("agyfiles", configured_cmd) + [target_dir]
+    subprocess.Popen(cmd, env=clean_subprocess_env(), start_new_session=True)
+    return "spawn"
+
+
+def open_in_agypdf(pdf_path: str, configured_cmd: str = "agypdf") -> str:
+    """Open a PDF in running AgyPDF via IPC, or spawn it."""
+    p = str(pdf_path)
+    if send_ipc(AGYPDF_IPC, {"action": "open", "files": [p]}):
+        return "ipc"
+    cmd = resolve_app_cmd("agypdf", configured_cmd) + [p]
+    subprocess.Popen(cmd, env=clean_subprocess_env(), start_new_session=True)
+    return "spawn"
+
+
+def open_in_agyops(action: str = "show", configured_cmd: str = "agyops") -> str:
+    """Focus running AgyOps via IPC, or spawn it."""
+    if send_ipc(AGYOPS_IPC, {"action": action}):
+        return "ipc"
+    cmd = resolve_app_cmd("agyops", configured_cmd)
     subprocess.Popen(cmd, env=clean_subprocess_env(), start_new_session=True)
     return "spawn"

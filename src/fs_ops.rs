@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "egui-ui"), allow(dead_code))]
 use crate::config::{AppConfig, DateFormat};
 use std::fs;
 #[cfg(unix)]

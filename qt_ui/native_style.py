@@ -17,6 +17,7 @@ from PyQt6.QtGui import QColor, QIcon, QPalette
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
+    QListView,
     QListWidget,
     QMainWindow,
     QPlainTextEdit,
@@ -88,6 +89,7 @@ def parse_kdeglobals_palette(
     btn_fg = _get("Colors:Button", "ForegroundNormal") or win_fg
     sel_bg = _get("Colors:Selection", "BackgroundNormal")
     sel_fg = _get("Colors:Selection", "ForegroundNormal")
+    link_fg = _get("Colors:View", "ForegroundLink")
     tip_bg = _get("Colors:Tooltip", "BackgroundNormal") or btn_bg
     tip_fg = _get("Colors:Tooltip", "ForegroundNormal") or win_fg
     dis_fg = _get("Colors:Window", "ForegroundInactive")
@@ -116,8 +118,12 @@ def parse_kdeglobals_palette(
             pal.setColor(grp, QPalette.ColorRole.ButtonText, btn_fg)
         if sel_bg is not None:
             pal.setColor(grp, QPalette.ColorRole.Highlight, sel_bg)
+            if hasattr(QPalette.ColorRole, "Accent"):
+                pal.setColor(grp, QPalette.ColorRole.Accent, sel_bg)
         if sel_fg is not None:
             pal.setColor(grp, QPalette.ColorRole.HighlightedText, sel_fg)
+        if link_fg is not None:
+            pal.setColor(grp, QPalette.ColorRole.Link, link_fg)
         if tip_bg is not None:
             pal.setColor(grp, QPalette.ColorRole.ToolTipBase, tip_bg)
         if tip_fg is not None:
@@ -247,10 +253,9 @@ def polish_kde_hig_window(window: QMainWindow) -> None:
     """Apply KDE Plasma 6 HIG polish: 1px splitters, frameless views, 22x22 toolbars."""
     for splitter in window.findChildren(QSplitter):
         splitter.setHandleWidth(1)
-        for i in range(splitter.count()):
-            w = splitter.widget(i)
-            if isinstance(w, (QTreeView, QTreeWidget, QListWidget, QPlainTextEdit)):
-                w.setFrameShape(QFrame.Shape.NoFrame)
+
+    for w in window.findChildren((QTreeView, QListView, QTreeWidget, QListWidget, QPlainTextEdit)):
+        w.setFrameShape(QFrame.Shape.NoFrame)
 
     for tb in window.findChildren(QToolBar):
         tb.setIconSize(QSize(22, 22))

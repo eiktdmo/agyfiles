@@ -30,10 +30,19 @@ def test_install_ps1_invariants():
     assert 'GetFolderPath("Desktop")' in text
     assert "Rustlang.Rustup" in text
     assert "PyQt6" in text
+    assert "-WithEgui" in text or "[switch]$WithEgui" in text
+    assert "--features egui-ui" in text
+
+
+def test_inno_setup_invariants():
+    text = (ROOT / "packaging" / "windows" / "agyfiles.iss").read_text(encoding="utf-8")
+    assert r'Source: "..\..\qt_ui\*.py"; Excludes: "test_*.py"' in text
+    assert "(egui Fallback)" not in text
 
 
 if __name__ == "__main__":
     test_install_agyfiles_bat_invariants()
     test_windows_installer_bat_delegates()
     test_install_ps1_invariants()
+    test_inno_setup_invariants()
     print("OK: AgyFiles Windows installer checks passed.")

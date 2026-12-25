@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -16,7 +17,7 @@ if _UI_DIR not in sys.path:
     sys.path.insert(0, _UI_DIR)
 
 from PyQt6.QtCore import QDir, QEvent, QItemSelectionModel, QModelIndex, QSize, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QActionGroup, QFileSystemModel, QIcon, QKeySequence, QPalette, QPixmap
+from PyQt6.QtGui import QAction, QActionGroup, QCursor, QFileSystemModel, QIcon, QKeySequence, QPalette, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -24,8 +25,10 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFileIconProvider,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -43,6 +46,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSlider,
     QSplitter,
     QStackedWidget,
     QTabBar,
@@ -56,6 +60,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from devices import (
+    DeviceEntry,
+    discover_all_devices,
+    find_best_photo_dir,
+    is_device_or_fuse_mount,
+    is_iphone_path,
+    mount_device,
+    mount_kio_url,
+    unmount_device,
+)
+
 from dialogs_extra import (
     AboutDialog,
     GlobSelectDialog,
@@ -64,6 +79,17 @@ from dialogs_extra import (
     VpnCredentialsDialog,
 )
 from hotkeys import DEFAULT_HOTKEYS, HOTKEY_LABELS, HotkeyEngine
+from photo_tools import (
+    empty_trash,
+    execute_import_by_date,
+    expand_live_photo_pairs,
+    is_trash_path,
+    plan_import_by_date,
+    plan_import_by_date_detailed,
+    restore_trash_files,
+    supports_browsable_trash,
+    trash_files_dir,
+)
 from pty_terminal import PtyTerminalWidget
 from quick_look import IMAGE_EXTS, MOLECULE_EXTS, QuickLookDialog, parse_molecule_metadata
 from rust_bridge import RustBridge
@@ -77,16 +103,26 @@ from superpowers import (
 )
 from views import (
     BreadcrumbBar,
+    DROP_ACTION_ASK,
     DirModel,
+    FileDropListView,
+    FileDropTreeView,
+    IMAGE_EXTS as VIEW_IMAGE_EXTS,
+    MEDIA_EXTS,
     MillerColumnsView,
+    PhotoGridView,
+    ROLE_ENTRY_SIZE,
     extract_archive_members,
+    filter_valid_drop_sources,
     format_size,
     is_archive_file,
     is_virtual_archive_path,
+    load_oriented_pixmap,
     make_virtual_archive_path,
     parent_of_virtual_archive,
     parse_virtual_archive_path,
     read_archive_member_bytes,
+    resolve_drop_action,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -97,6 +133,7 @@ DEFAULT_SETTINGS: dict = {
     "theme": "system",
     "show_hidden": False,
     "default_view_mode": "details",
+    "icon_grid_size": 128,
     "smart_clean_patterns": [
         "__pycache__",
         ".pytest_cache",
@@ -111,6 +148,8 @@ DEFAULT_SETTINGS: dict = {
     "cmd_mol": "agymolden",
     "cmd_search": "agydesk",
     "cmd_terminal": "konsole",
+    "cmd_pdf": "agypdf",
+    "cmd_ops": "agyops",
     "pinned_places": [],
     "shortcut_split": "F3",
     "shortcut_preview": "F11",
@@ -194,27 +233,110 @@ class _TabDropBar(QTabBar):
                 idx = self.currentIndex()
             sources = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
             if sources and idx >= 0:
-                act = int(
-                    Qt.DropAction.MoveAction.value
-                    if event.proposedAction() == Qt.DropAction.MoveAction
-                    else Qt.DropAction.CopyAction.value
-                )
+                act = resolve_drop_action(event.modifiers())
                 self.files_dropped_on_tab.emit(sources, idx, act)
-                event.acceptProposedAction()
+                event.accept()
                 return
         super().dropEvent(event)
+
+
+class _PlacesDropList(QListWidget):
+    """Places sidebar list that accepts file drops onto any bookmarked folder."""
+
+    files_dropped_on_dir = pyqtSignal(list, str, int)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:
+        it = self.itemAt(event.position().toPoint())
+        if it is not None and event.mimeData().hasUrls():
+            dest = str(it.data(Qt.ItemDataRole.UserRole) or "")
+            if dest and os.path.isdir(dest):
+                self.setCurrentItem(it)
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:
+        it = self.itemAt(event.position().toPoint())
+        if it is not None and event.mimeData().hasUrls():
+            dest = str(it.data(Qt.ItemDataRole.UserRole) or "")
+            sources = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            if dest and os.path.isdir(dest) and sources:
+                act = resolve_drop_action(event.modifiers())
+                self.files_dropped_on_dir.emit(sources, dest, act)
+                event.accept()
+                return
+        event.ignore()
+
+
+class _FolderTreeDropView(QTreeView):
+    """Sidebar folder tree that accepts file drops onto any folder row."""
+
+    files_dropped_on_dir = pyqtSignal(list, str, int)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:
+        idx = self.indexAt(event.position().toPoint())
+        mdl = self.model()
+        if idx.isValid() and mdl is not None and hasattr(mdl, "filePath") and event.mimeData().hasUrls():
+            dest = mdl.filePath(idx)
+            if dest and os.path.isdir(dest):
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:
+        idx = self.indexAt(event.position().toPoint())
+        mdl = self.model()
+        if idx.isValid() and mdl is not None and hasattr(mdl, "filePath") and event.mimeData().hasUrls():
+            dest = mdl.filePath(idx)
+            sources = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            if dest and os.path.isdir(dest) and sources:
+                act = resolve_drop_action(event.modifiers())
+                self.files_dropped_on_dir.emit(sources, dest, act)
+                event.accept()
+                return
+        event.ignore()
 
 
 class FilePane(QWidget):
     """Dolphin-style file pane with Tabs, BreadcrumbBar, Git badge, and 4 switchable views."""
 
     selection_changed = pyqtSignal(str)
+    selection_summary_changed = pyqtSignal()
     activated_dir = pyqtSignal(str)
     focused_in = pyqtSignal()
     quick_look_requested = pyqtSignal(str)
     files_drop_requested = pyqtSignal(list, str, int)
     file_open_requested = pyqtSignal(str)
     context_requested = pyqtSignal(object, str)
+    move_to_requested = pyqtSignal()
+    copy_to_requested = pyqtSignal()
+    delete_requested = pyqtSignal()
+    import_by_date_requested = pyqtSignal()
+    restore_trash_requested = pyqtSignal()
+    empty_trash_requested = pyqtSignal()
+    eject_device_requested = pyqtSignal(str)
+    zoom_changed = pyqtSignal(int)
+    git_status_ready = pyqtSignal(int, str, str, dict)
 
     def __init__(
         self,
@@ -223,6 +345,7 @@ class FilePane(QWidget):
         get_hidden,
         bridge: Optional[RustBridge] = None,
         view_mode: str = "details",
+        icon_grid_size: int = 128,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -230,6 +353,9 @@ class FilePane(QWidget):
         self.get_hidden = get_hidden
         self.bridge = bridge
         self.view_mode = view_mode if view_mode in ("details", "compact", "icons", "columns") else "details"
+        self._icon_grid_size = max(48, min(256, int(icon_grid_size)))
+        self._git_gen = 0
+        self.git_status_ready.connect(self._on_git_status_ready)
 
         self.tabs_data: list[dict] = [
             {"dir": str(start_dir.resolve()), "history": [], "hist_idx": -1}
@@ -276,6 +402,7 @@ class FilePane(QWidget):
         nav.setSpacing(4)
         self.breadcrumb = BreadcrumbBar(self.get_hidden)
         self.breadcrumb.path_requested.connect(self.navigate)
+        self.breadcrumb.files_dropped.connect(self.files_drop_requested.emit)
         self.path_edit = self.breadcrumb.path_edit
 
         self.filter_edit = QLineEdit()
@@ -287,8 +414,16 @@ class FilePane(QWidget):
             else self.refresh(refresh_git=False)
         )
 
+        self.btn_media_filter = QToolButton()
+        self.btn_media_filter.setText("Photos Only")
+        self.btn_media_filter.setCheckable(True)
+        self.btn_media_filter.setAutoRaise(True)
+        self.btn_media_filter.setToolTip("Show only photos and videos (hide .AAE sidecars and other files)")
+        self.btn_media_filter.toggled.connect(self._on_media_filter_toggled)
+
         nav.addWidget(self.breadcrumb, 1)
         nav.addWidget(self.filter_edit)
+        nav.addWidget(self.btn_media_filter)
 
         self.view_buttons: dict[str, QToolButton] = {}
         for mode_key, icon_name, tip in (
@@ -312,6 +447,101 @@ class FilePane(QWidget):
 
         vbox.addLayout(nav)
 
+        # Device / iPhone banner (shown automatically on KIO-Fuse / GVFS / iFuse mounts)
+        self.device_banner = QFrame()
+        self.device_banner.setFrameShape(QFrame.Shape.StyledPanel)
+        db_row = QHBoxLayout(self.device_banner)
+        db_row.setContentsMargins(6, 3, 6, 3)
+        db_row.setSpacing(6)
+        self.lbl_device_banner = QLabel("Removable Device")
+        self.btn_device_dcim = QToolButton()
+        self.btn_device_dcim.setText("Photos (DCIM) Grid")
+        self.btn_device_dcim.setAutoRaise(True)
+        self.btn_device_dcim.clicked.connect(self._open_device_dcim_grid)
+        self.btn_device_flat = QToolButton()
+        self.btn_device_flat.setText("All Subfolders")
+        self.btn_device_flat.setCheckable(True)
+        self.btn_device_flat.setAutoRaise(True)
+        self.btn_device_flat.toggled.connect(self._on_recursive_media_toggled)
+        self.chk_pair_live = QCheckBox("Pair Live Photos")
+        self.chk_pair_live.setChecked(True)
+        self.chk_pair_live.setToolTip("Automatically include matching .MOV clips when moving, copying, or deleting iPhone photos")
+        self.btn_device_import = QToolButton()
+        self.btn_device_import.setText("Import by Date…")
+        self.btn_device_import.setAutoRaise(True)
+        self.btn_device_import.clicked.connect(self.import_by_date_requested.emit)
+        self.btn_device_eject = QToolButton()
+        self.btn_device_eject.setText("Eject")
+        self.btn_device_eject.setAutoRaise(True)
+        self.btn_device_eject.clicked.connect(lambda: self.eject_device_requested.emit(self.current_dir))
+        db_row.addWidget(self.lbl_device_banner)
+        db_row.addStretch(1)
+        db_row.addWidget(self.btn_device_dcim)
+        db_row.addWidget(self.btn_device_flat)
+        db_row.addWidget(self.chk_pair_live)
+        db_row.addWidget(self.btn_device_import)
+        db_row.addWidget(self.btn_device_eject)
+        self.device_banner.hide()
+        vbox.addWidget(self.device_banner)
+
+        # Trash banner (shown automatically when browsing Trash)
+        self.trash_banner = QFrame()
+        self.trash_banner.setFrameShape(QFrame.Shape.StyledPanel)
+        tb_row = QHBoxLayout(self.trash_banner)
+        tb_row.setContentsMargins(6, 3, 6, 3)
+        tb_row.setSpacing(6)
+        tb_row.addWidget(QLabel("Trash"))
+        tb_row.addStretch(1)
+        self.btn_trash_restore = QToolButton()
+        self.btn_trash_restore.setText("Restore Selected")
+        self.btn_trash_restore.setAutoRaise(True)
+        self.btn_trash_restore.clicked.connect(self.restore_trash_requested.emit)
+        self.btn_trash_empty = QToolButton()
+        self.btn_trash_empty.setText("Empty Trash")
+        self.btn_trash_empty.setAutoRaise(True)
+        self.btn_trash_empty.clicked.connect(self.empty_trash_requested.emit)
+        tb_row.addWidget(self.btn_trash_restore)
+        tb_row.addWidget(self.btn_trash_empty)
+        self.trash_banner.hide()
+        vbox.addWidget(self.trash_banner)
+
+        # Contextual selection action bar (shown when 1+ items selected)
+        self.selection_bar = QFrame()
+        self.selection_bar.setFrameShape(QFrame.Shape.StyledPanel)
+        sb_row = QHBoxLayout(self.selection_bar)
+        sb_row.setContentsMargins(6, 3, 6, 3)
+        sb_row.setSpacing(6)
+        self.lbl_sel_summary = QLabel("")
+        self.btn_sel_move = QToolButton()
+        self.btn_sel_move.setText("Move To…")
+        self.btn_sel_move.setAutoRaise(True)
+        self.btn_sel_move.clicked.connect(self.move_to_requested.emit)
+        self.btn_sel_copy = QToolButton()
+        self.btn_sel_copy.setText("Copy To…")
+        self.btn_sel_copy.setAutoRaise(True)
+        self.btn_sel_copy.clicked.connect(self.copy_to_requested.emit)
+        self.btn_sel_delete = QToolButton()
+        self.btn_sel_delete.setText("Trash")
+        self.btn_sel_delete.setAutoRaise(True)
+        self.btn_sel_delete.clicked.connect(self.delete_requested.emit)
+        self.btn_sel_ql = QToolButton()
+        self.btn_sel_ql.setText("Quick Look")
+        self.btn_sel_ql.setAutoRaise(True)
+        self.btn_sel_ql.clicked.connect(self._quick_look_first_selected)
+        self.btn_sel_clear = QToolButton()
+        self.btn_sel_clear.setText("Clear")
+        self.btn_sel_clear.setAutoRaise(True)
+        self.btn_sel_clear.clicked.connect(self.clear_selection)
+        sb_row.addWidget(self.lbl_sel_summary)
+        sb_row.addStretch(1)
+        sb_row.addWidget(self.btn_sel_move)
+        sb_row.addWidget(self.btn_sel_copy)
+        sb_row.addWidget(self.btn_sel_delete)
+        sb_row.addWidget(self.btn_sel_ql)
+        sb_row.addWidget(self.btn_sel_clear)
+        self.selection_bar.hide()
+        vbox.addWidget(self.selection_bar)
+
         # Shared DirModel
         thumb_fn = (
             (lambda p, sz: self.bridge.generate_thumbnail(p, sz))
@@ -319,13 +549,15 @@ class FilePane(QWidget):
             else None
         )
         self.model = DirModel(self.icon_provider, self, thumb_fn=thumb_fn)
+        self.model.set_icon_size(self._icon_grid_size)
         self.model.files_dropped.connect(self.files_drop_requested.emit)
 
         self.view_stack = QStackedWidget()
 
-        # 0: Details (QTreeView)
-        self.tree = QTreeView()
+        # 0: Details (FileDropTreeView)
+        self.tree = FileDropTreeView()
         self.tree.setModel(self.model)
+        self.tree.setFrameShape(QFrame.Shape.NoFrame)
         self.tree.setAlternatingRowColors(True)
         self.tree.setRootIsDecorated(False)
         self.tree.setUniformRowHeights(True)
@@ -341,6 +573,7 @@ class FilePane(QWidget):
         self.tree.setColumnWidth(5, 36)
         self.tree.activated.connect(self._on_model_activated)
         self.tree.selectionModel().currentChanged.connect(self._on_current_changed)
+        self.tree.selectionModel().selectionChanged.connect(lambda _s, _d: self._on_selection_changed())
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(
             lambda pos: self._emit_context(self.tree, pos)
@@ -348,10 +581,11 @@ class FilePane(QWidget):
         self.tree.installEventFilter(self)
         self.view_stack.addWidget(self.tree)
 
-        # 1: Compact (QListView in ListMode, wrapping)
-        self.compact_view = QListView()
+        # 1: Compact (FileDropListView in ListMode, wrapping)
+        self.compact_view = FileDropListView()
         self.compact_view.setModel(self.model)
         self.compact_view.setModelColumn(0)
+        self.compact_view.setFrameShape(QFrame.Shape.NoFrame)
         self.compact_view.setViewMode(QListView.ViewMode.ListMode)
         self.compact_view.setFlow(QListView.Flow.TopToBottom)
         self.compact_view.setWrapping(True)
@@ -362,6 +596,7 @@ class FilePane(QWidget):
         self.compact_view.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.compact_view.activated.connect(self._on_model_activated)
         self.compact_view.selectionModel().currentChanged.connect(self._on_current_changed)
+        self.compact_view.selectionModel().selectionChanged.connect(lambda _s, _d: self._on_selection_changed())
         self.compact_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.compact_view.customContextMenuRequested.connect(
             lambda pos: self._emit_context(self.compact_view, pos)
@@ -369,21 +604,15 @@ class FilePane(QWidget):
         self.compact_view.installEventFilter(self)
         self.view_stack.addWidget(self.compact_view)
 
-        # 2: Icon Grid (QListView.IconMode + async thumbnails)
-        self.icon_view = QListView()
+        # 2: Icon Grid (PhotoGridView with Dolphin selection badges & EXIF thumbnails)
+        self.icon_view = PhotoGridView()
         self.icon_view.setModel(self.model)
         self.icon_view.setModelColumn(0)
-        self.icon_view.setViewMode(QListView.ViewMode.IconMode)
-        self.icon_view.setIconSize(QSize(48, 48))
-        self.icon_view.setGridSize(QSize(96, 84))
-        self.icon_view.setResizeMode(QListView.ResizeMode.Adjust)
-        self.icon_view.setWordWrap(True)
-        self.icon_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.icon_view.setDragEnabled(True)
-        self.icon_view.setAcceptDrops(True)
-        self.icon_view.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.icon_view.apply_icon_size(self._icon_grid_size)
+        self.icon_view.zoom_delta.connect(self._on_icon_zoom_delta)
         self.icon_view.activated.connect(self._on_model_activated)
         self.icon_view.selectionModel().currentChanged.connect(self._on_current_changed)
+        self.icon_view.selectionModel().selectionChanged.connect(lambda _s, _d: self._on_selection_changed())
         self.icon_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.icon_view.customContextMenuRequested.connect(
             lambda pos: self._emit_context(self.icon_view, pos)
@@ -397,6 +626,7 @@ class FilePane(QWidget):
         self.miller_view.directory_changed.connect(self.navigate)
         self.miller_view.file_activated.connect(self.file_open_requested.emit)
         self.miller_view.context_menu_requested.connect(self.context_requested.emit)
+        self.miller_view.files_dropped.connect(self.files_drop_requested.emit)
         self.view_stack.addWidget(self.miller_view)
 
         vbox.addWidget(self.view_stack, 1)
@@ -423,6 +653,93 @@ class FilePane(QWidget):
             return None
         return Path(self.current_dir)
 
+    def set_icon_size(self, px: int) -> None:
+        px = max(48, min(256, int(px)))
+        self._icon_grid_size = px
+        self.icon_view.apply_icon_size(px)
+
+    def _on_icon_zoom_delta(self, delta: int) -> None:
+        new_sz = max(48, min(256, self._icon_grid_size + delta))
+        if new_sz != self._icon_grid_size:
+            self.set_icon_size(new_sz)
+            self.zoom_changed.emit(new_sz)
+
+    def _on_media_filter_toggled(self, checked: bool) -> None:
+        self.model.set_media_only(checked)
+        self._on_selection_changed()
+
+    def _on_recursive_media_toggled(self, checked: bool) -> None:
+        self.model.set_recursive_media(checked)
+        self._on_selection_changed()
+
+    def _open_device_dcim_grid(self) -> None:
+        best = find_best_photo_dir(self.current_dir)
+        self.set_view_mode("icons", refresh_now=False)
+        if str(best) != self.current_dir:
+            self.navigate(best)
+        else:
+            self.icon_view.prefetch_visible()
+
+    def _quick_look_first_selected(self) -> None:
+        sel = self.selected_raw_paths()
+        if sel:
+            self.quick_look_requested.emit(sel[0])
+
+    def clear_selection(self) -> None:
+        view = self.active_view()
+        if isinstance(view, QAbstractItemView):
+            view.clearSelection()
+        self._on_selection_changed()
+
+    def selection_stats(self) -> tuple[int, int]:
+        """Return (selected_count, total_bytes_of_selected)."""
+        if self.view_mode == "columns":
+            sel = self.miller_view.selected_paths()
+            return len(sel), 0
+        view = self.tree if self.view_mode == "details" else (
+            self.compact_view if self.view_mode == "compact" else self.icon_view
+        )
+        sm = view.selectionModel()
+        if sm is None:
+            return 0, 0
+        rows = sorted({idx.row() for idx in sm.selectedIndexes()})
+        total = 0
+        for r in rows:
+            entry = self.model.entry_at(r)
+            if entry is not None:
+                total += entry.size
+        return len(rows), total
+
+    def _on_selection_changed(self) -> None:
+        count, total_bytes = self.selection_stats()
+        if count > 0:
+            self.lbl_sel_summary.setText(f"{count} selected ({format_size(total_bytes)})")
+            on_dev = is_device_or_fuse_mount(self.current_dir)
+            self.btn_sel_delete.setText("Delete from Device" if on_dev else "Trash")
+            self.selection_bar.show()
+        else:
+            self.selection_bar.hide()
+        self.selection_summary_changed.emit()
+
+    def _update_device_banner(self) -> None:
+        if is_virtual_archive_path(self.current_dir):
+            self.device_banner.hide()
+            self.trash_banner.hide()
+            return
+        self.trash_banner.setVisible(is_trash_path(self.current_dir))
+        if is_device_or_fuse_mount(self.current_dir):
+            if is_iphone_path(self.current_dir):
+                self.lbl_device_banner.setText("iPhone Storage")
+                self.btn_device_dcim.show()
+                self.chk_pair_live.show()
+            else:
+                self.lbl_device_banner.setText("Removable Device")
+                self.btn_device_dcim.hide()
+                self.chk_pair_live.hide()
+            self.device_banner.show()
+        else:
+            self.device_banner.hide()
+
     def set_view_mode(self, mode: str, refresh_now: bool = True) -> None:
         if mode not in ("details", "compact", "icons", "columns"):
             mode = "details"
@@ -432,6 +749,8 @@ class FilePane(QWidget):
         idx_map = {"details": 0, "compact": 1, "icons": 2, "columns": 3}
         self.view_stack.setCurrentIndex(idx_map[mode])
         self.model.set_thumbnails_enabled(mode == "icons")
+        if mode == "icons":
+            QTimer.singleShot(0, self.icon_view.prefetch_visible)
         if refresh_now and mode == "columns":
             self.miller_view.set_directory(
                 self.current_dir,
@@ -481,6 +800,13 @@ class FilePane(QWidget):
 
     def navigate(self, target: str | Path, record_history: bool = True) -> None:
         raw = str(target)
+        if raw.startswith(("afc://", "mtp://", "camera://")):
+            mp, err = mount_kio_url(raw)
+            if not mp:
+                QMessageBox.warning(self, "Mount Device", err or f"Could not mount {raw}")
+                return
+            raw = mp
+
         if is_virtual_archive_path(raw):
             arch_p, _inner = parse_virtual_archive_path(raw)
             if not arch_p.is_file():
@@ -513,7 +839,9 @@ class FilePane(QWidget):
         self.tab_bar.setTabText(self.active_tab, tab_lbl)
 
         self.breadcrumb.set_path(resolved_str)
+        self._update_device_banner()
         self.refresh()
+        self._on_selection_changed()
         self.activated_dir.emit(resolved_str)
 
     def go_back(self) -> None:
@@ -537,24 +865,46 @@ class FilePane(QWidget):
             self.navigate(p.parent)
 
     def _refresh_git(self) -> None:
+        self._git_gen += 1
+        gen = self._git_gen
+        target_dir = self.current_dir
         self.git_branch = ""
         self.git_statuses = {}
-        if is_virtual_archive_path(self.current_dir):
-            self.lbl_git.hide()
+        self.lbl_git.hide()
+        if is_virtual_archive_path(target_dir) or is_device_or_fuse_mount(target_dir):
             return
-        if self.bridge and self.bridge.is_available():
+        if not (self.bridge and self.bridge.is_available()):
+            return
+        bridge = self.bridge
+
+        def _git_bg() -> None:
+            branch = ""
+            statuses: dict[str, str] = {}
             try:
-                info = self.bridge.git_status(self.current_dir)
+                info = bridge.git_status(target_dir)
                 if info.get("is_repo"):
-                    self.git_branch = info.get("branch", "")
-                    self.git_statuses = info.get("statuses", {}) or {}
+                    branch = info.get("branch", "")
+                    statuses = info.get("statuses", {}) or {}
             except Exception:
+                return
+            try:
+                self.git_status_ready.emit(gen, target_dir, branch, statuses)
+            except RuntimeError:
                 pass
+
+        threading.Thread(target=_git_bg, daemon=True).start()
+
+    def _on_git_status_ready(self, gen: int, target_dir: str, branch: str, statuses: dict) -> None:
+        if gen != self._git_gen or target_dir != self.current_dir:
+            return
+        self.git_branch = branch
+        self.git_statuses = statuses or {}
         if self.git_branch:
             self.lbl_git.setText(f"git: {self.git_branch}")
             self.lbl_git.show()
         else:
             self.lbl_git.hide()
+        self.model.apply_git_statuses(self.git_statuses)
 
     def refresh(self, refresh_git: bool = True) -> None:
         if refresh_git:
@@ -1033,6 +1383,10 @@ class SettingsDialog(QDialog):
         tools_form.addRow("AgyDesk / Search app:", self.ed_search)
         self.ed_term = QLineEdit(self.settings.get("cmd_terminal", "konsole"))
         tools_form.addRow("External terminal:", self.ed_term)
+        self.ed_pdf = QLineEdit(self.settings.get("cmd_pdf", "agypdf"))
+        tools_form.addRow("PDF reader (AgyPDF):", self.ed_pdf)
+        self.ed_ops = QLineEdit(self.settings.get("cmd_ops", "agyops"))
+        tools_form.addRow("Cluster/VPN hub (AgyOps):", self.ed_ops)
         tabs.addTab(tools_w, "External Tools")
 
         # --- Tab 4: Hotkeys (all 44 chorded/comma-separated hotkeys) ---
@@ -1104,6 +1458,8 @@ class SettingsDialog(QDialog):
         out["mol_extensions"] = [e.strip().lstrip(".") for e in self.ed_mol_exts.text().split(",") if e.strip()]
         out["cmd_search"] = self.ed_search.text().strip() or "agydesk"
         out["cmd_terminal"] = self.ed_term.text().strip() or "konsole"
+        out["cmd_pdf"] = self.ed_pdf.text().strip() or "agypdf"
+        out["cmd_ops"] = self.ed_ops.text().strip() or "agyops"
         hk_out: dict[str, str] = {}
         for action_id, ed in self.hotkey_edits.items():
             val = ed.text().strip()
@@ -1112,7 +1468,211 @@ class SettingsDialog(QDialog):
         return out
 
 
+class ImportByDateDialog(QDialog):
+    """Non-blocking background photo/video import dialog with live progress, cancel, and dedup."""
+
+    _phase_sig = pyqtSignal(str)
+    _progress_sig = pyqtSignal(int, int, str)
+    _finished_sig = pyqtSignal(dict)
+    import_finished = pyqtSignal(dict)
+
+    def __init__(
+        self,
+        sources: list[str],
+        default_dest: str,
+        pair_live_photos: bool = True,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Import Photos by Date")
+        self.setMinimumWidth(520)
+        self._sources = list(sources)
+        self._running = False
+        self._phase_text = "Preparing"
+        self._cancel_event = threading.Event()
+        self._worker_thread: Optional[threading.Thread] = None
+        self.last_summary: Optional[dict] = None
+
+        vbox = QVBoxLayout(self)
+        self.lbl_info = QLabel(
+            f"{len(self._sources)} file(s) queued for import into YYYY/YYYY-MM folders."
+        )
+        vbox.addWidget(self.lbl_info)
+
+        dest_row = QHBoxLayout()
+        dest_row.addWidget(QLabel("Destination:"))
+        self.ed_dest = QLineEdit(default_dest)
+        self.btn_browse = QPushButton("Browse…")
+        self.btn_browse.clicked.connect(self._browse_dest)
+        dest_row.addWidget(self.ed_dest, 1)
+        dest_row.addWidget(self.btn_browse)
+        vbox.addLayout(dest_row)
+
+        self.chk_pair_live = QCheckBox("Pair Live Photos (include matching .MOV clips)")
+        self.chk_pair_live.setChecked(pair_live_photos)
+        self.chk_skip_existing = QCheckBox(
+            "Skip already-imported files (matching name, size & checksum)"
+        )
+        self.chk_skip_existing.setChecked(True)
+        self.chk_delete_originals = QCheckBox("Delete verified originals after import (Move)")
+        self.chk_delete_originals.setChecked(False)
+        self.chk_delete_originals.setToolTip(
+            "Originals are deleted only after confirming the copied file size matches exactly."
+        )
+        vbox.addWidget(self.chk_pair_live)
+        vbox.addWidget(self.chk_skip_existing)
+        vbox.addWidget(self.chk_delete_originals)
+
+        self.lbl_status = QLabel("Ready.")
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        vbox.addWidget(self.lbl_status)
+        vbox.addWidget(self.progress_bar)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.btn_start = QPushButton("Start Import")
+        self.btn_start.setDefault(True)
+        self.btn_start.clicked.connect(self.start_import)
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.clicked.connect(self._on_cancel_clicked)
+        btn_row.addWidget(self.btn_start)
+        btn_row.addWidget(self.btn_cancel)
+        vbox.addLayout(btn_row)
+
+        self._phase_sig.connect(self._on_phase)
+        self._progress_sig.connect(self._on_progress)
+        self._finished_sig.connect(self._on_finished)
+
+    def _browse_dest(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Import Photos Into (YYYY/YYYY-MM)", self.ed_dest.text().strip() or str(Path.home())
+        )
+        if chosen:
+            self.ed_dest.setText(chosen)
+
+    def _set_controls_enabled(self, enabled: bool) -> None:
+        self.ed_dest.setEnabled(enabled)
+        self.btn_browse.setEnabled(enabled)
+        self.chk_pair_live.setEnabled(enabled)
+        self.chk_skip_existing.setEnabled(enabled)
+        self.chk_delete_originals.setEnabled(enabled)
+        self.btn_start.setEnabled(enabled)
+
+    def _on_phase(self, text: str) -> None:
+        self._phase_text = text
+        self.lbl_status.setText(text)
+
+    def _on_progress(self, done: int, total: int, name: str) -> None:
+        hi = max(total, 1)
+        self.progress_bar.setMaximum(hi)
+        self.progress_bar.setValue(min(done, hi))
+        if name:
+            self.lbl_status.setText(f"{self._phase_text} ({done}/{total}) — {name}")
+
+    def start_import(self) -> None:
+        if self._running:
+            return
+        dest_str = self.ed_dest.text().strip()
+        if not dest_str:
+            self.lbl_status.setText("Please choose a destination folder.")
+            return
+        pair_live = self.chk_pair_live.isChecked()
+        skip_existing = self.chk_skip_existing.isChecked()
+        delete_orig = self.chk_delete_originals.isChecked()
+        sources = list(self._sources)
+
+        self._running = True
+        self._cancel_event.clear()
+        self._set_controls_enabled(False)
+        self.btn_cancel.setText("Cancel Import")
+        self.btn_cancel.setEnabled(True)
+        self.progress_bar.setValue(0)
+
+        def _worker() -> None:
+            self._phase_sig.emit("Scanning EXIF dates & checking existing files…")
+            plan_res = plan_import_by_date_detailed(
+                sources,
+                Path(dest_str),
+                pair_live_photos=pair_live,
+                skip_existing=skip_existing,
+                progress_cb=lambda d, t, n: self._progress_sig.emit(d, t, n),
+                cancel_flag=self._cancel_event.is_set,
+            )
+            skipped_count = len(plan_res["skipped"])
+            plan = plan_res["plan"]
+            if plan_res["cancelled"] or not plan:
+                self._finished_sig.emit(
+                    {
+                        "copied": 0,
+                        "deleted": 0,
+                        "skipped": skipped_count,
+                        "errors": [],
+                        "cancelled": bool(plan_res["cancelled"]),
+                        "dest": dest_str,
+                    }
+                )
+                return
+
+            self._phase_sig.emit(f"Importing {len(plan)} new file(s)…")
+            exec_res = execute_import_by_date(
+                plan,
+                delete_originals=delete_orig,
+                progress_cb=lambda d, t, n: self._progress_sig.emit(d, t, n),
+                cancel_flag=self._cancel_event.is_set,
+            )
+            exec_res["skipped"] = skipped_count
+            exec_res["dest"] = dest_str
+            self._finished_sig.emit(exec_res)
+
+        self._worker_thread = threading.Thread(target=_worker, daemon=True)
+        self._worker_thread.start()
+
+    def _on_cancel_clicked(self) -> None:
+        if self._running:
+            self._cancel_event.set()
+            self.btn_cancel.setEnabled(False)
+            self.lbl_status.setText("Cancelling after current file…")
+            return
+        if self.last_summary is not None:
+            self.accept()
+        else:
+            self.reject()
+
+    def _on_finished(self, summary: dict) -> None:
+        self._running = False
+        self.last_summary = summary
+        self._set_controls_enabled(True)
+        self.btn_cancel.setText("Close")
+        self.btn_cancel.setEnabled(True)
+        if not summary.get("cancelled"):
+            self.progress_bar.setMaximum(max(self.progress_bar.maximum(), 1))
+            self.progress_bar.setValue(self.progress_bar.maximum())
+
+        prefix = "Cancelled" if summary.get("cancelled") else "Done"
+        parts = [f"{summary['copied']} imported"]
+        if summary.get("skipped"):
+            parts.append(f"{summary['skipped']} skipped")
+        if summary.get("deleted"):
+            parts.append(f"{summary['deleted']} original(s) deleted")
+        if summary.get("errors"):
+            parts.append(f"{len(summary['errors'])} error(s)")
+        self.lbl_status.setText(f"{prefix}: {', '.join(parts)}.")
+        self.import_finished.emit(summary)
+
+    def closeEvent(self, event) -> None:
+        if self._running:
+            self._cancel_event.set()
+            if self._worker_thread is not None:
+                self._worker_thread.join(timeout=0.5)
+        super().closeEvent(event)
+
+
 class AgyFilesWindow(QMainWindow):
+    devices_refreshed = pyqtSignal(list)
+    device_mount_done = pyqtSignal(object, str, str)
+
     def __init__(self, start_dir: Optional[Path] = None, last_dir_path: Optional[Path] = None) -> None:
         super().__init__()
         self._last_dir_path = last_dir_path
@@ -1130,6 +1690,13 @@ class AgyFilesWindow(QMainWindow):
         self._tail_timer = QTimer(self)
         self._tail_timer.setInterval(500)
         self._tail_timer.timeout.connect(self._poll_tail_f)
+        self._device_scan_in_flight = False
+        self._devices_timer = QTimer(self)
+        self._devices_timer.setInterval(5000)
+        self._devices_timer.timeout.connect(self._refresh_devices_async)
+        self._view_mode_actions: dict[str, QAction] = {}
+        self.devices_refreshed.connect(self._on_devices_refreshed)
+        self.device_mount_done.connect(self._on_device_mount_done)
 
         self.bridge = RustBridge(self, auto_start=True)
         self._companion_server = None
@@ -1161,6 +1728,8 @@ class AgyFilesWindow(QMainWindow):
         QApplication.instance().installEventFilter(self._lf_filter)
         if self.bridge.is_available():
             self.bridge.start_polling(450)
+        QTimer.singleShot(80, self._refresh_devices_async)
+        self._devices_timer.start()
 
     def _build_ui(self, init_dir: Path) -> None:
         main_split = QSplitter(Qt.Orientation.Vertical, self)
@@ -1184,10 +1753,12 @@ class AgyFilesWindow(QMainWindow):
         places_hdr.addWidget(btn_pin)
         sb_layout.addLayout(places_hdr)
 
-        self.places_list = QListWidget()
+        self.places_list = _PlacesDropList()
+        self.places_list.files_dropped_on_dir.connect(self._handle_files_dropped)
         self.places_list.setFrameShape(self.places_list.Shape.NoFrame)
+        self.places_list.setIconSize(QSize(20, 20))
         self.places_list.viewport().setAutoFillBackground(False)
-        self.places_list.setMaximumHeight(175)
+        self.places_list.setMaximumHeight(200)
         self.places_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.places_list.customContextMenuRequested.connect(self._places_context_menu)
         self.places_list.itemClicked.connect(
@@ -1196,31 +1767,46 @@ class AgyFilesWindow(QMainWindow):
         self._refresh_places_list()
         sb_layout.addWidget(self.places_list)
 
-        # Collapsible Folder Tree
+        # Devices (iPhone / USB / MTP / Camera)
+        dev_hdr = QHBoxLayout()
+        dev_hdr.addWidget(QLabel("Devices"))
+        dev_hdr.addStretch(1)
+        btn_ref_dev = QToolButton()
+        btn_ref_dev.setIcon(QIcon.fromTheme("view-refresh"))
+        btn_ref_dev.setToolTip("Scan for connected iPhones and USB devices")
+        btn_ref_dev.setAutoRaise(True)
+        btn_ref_dev.clicked.connect(self._refresh_devices_async)
+        dev_hdr.addWidget(btn_ref_dev)
+        sb_layout.addLayout(dev_hdr)
+
+        self.devices_list = QListWidget()
+        self.devices_list.setFrameShape(self.devices_list.Shape.NoFrame)
+        self.devices_list.setIconSize(QSize(20, 20))
+        self.devices_list.viewport().setAutoFillBackground(False)
+        self.devices_list.setMaximumHeight(110)
+        self.devices_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.devices_list.customContextMenuRequested.connect(self._devices_context_menu)
+        self.devices_list.itemClicked.connect(self._on_device_item_clicked)
+        sb_layout.addWidget(self.devices_list)
+
+        # Collapsible Folder Tree (lazy-initialized on first expand for fast startup)
         tree_hdr = QHBoxLayout()
         tree_hdr.addWidget(QLabel("Folder Tree"))
         tree_hdr.addStretch(1)
         self.btn_toggle_tree = QToolButton()
-        self.btn_toggle_tree.setText("▾")
+        self.btn_toggle_tree.setText("▸")
         self.btn_toggle_tree.setAutoRaise(True)
         self.btn_toggle_tree.clicked.connect(self._toggle_folder_tree)
         tree_hdr.addWidget(self.btn_toggle_tree)
         sb_layout.addLayout(tree_hdr)
 
-        self.fs_tree_model = QFileSystemModel(self)
-        self.fs_tree_model.setFilter(QDir.Filter.Dirs | QDir.Filter.NoDotAndDotDot)
-        self.fs_tree_model.setRootPath(str(Path.home()))
-        self.folder_tree = QTreeView()
-        self.folder_tree.setModel(self.fs_tree_model)
-        self.folder_tree.setRootIndex(self.fs_tree_model.index(str(Path.home())))
+        self.fs_tree_model: Optional[QFileSystemModel] = None
+        self.folder_tree = _FolderTreeDropView()
+        self.folder_tree.files_dropped_on_dir.connect(self._handle_files_dropped)
         self.folder_tree.setHeaderHidden(True)
-        for col in (1, 2, 3):
-            self.folder_tree.setColumnHidden(col, True)
         self.folder_tree.setFrameShape(self.folder_tree.Shape.NoFrame)
         self.folder_tree.viewport().setAutoFillBackground(False)
-        self.folder_tree.clicked.connect(
-            lambda idx: self.active_pane().navigate(self.fs_tree_model.filePath(idx))
-        )
+        self.folder_tree.hide()
         sb_layout.addWidget(self.folder_tree, 1)
 
         # Remote & VPNs collapsible/compact group
@@ -1244,8 +1830,14 @@ class AgyFilesWindow(QMainWindow):
         btn_ref_rem.setToolTip("Refresh remotes & VPNs")
         btn_ref_rem.setAutoRaise(True)
         btn_ref_rem.clicked.connect(self._refresh_remote_sidebar)
+        btn_open_ops = QToolButton()
+        btn_open_ops.setText("AgyOps")
+        btn_open_ops.setToolTip("Open AgyOps multi-cluster HPC & VPN control center")
+        btn_open_ops.setAutoRaise(True)
+        btn_open_ops.clicked.connect(self._open_in_agyops)
         rh.addWidget(QLabel("VPNs & SSHFS"))
         rh.addStretch(1)
+        rh.addWidget(btn_open_ops)
         rh.addWidget(btn_add_rem)
         rh.addWidget(btn_unmount_rem)
         rh.addWidget(btn_ref_rem)
@@ -1263,6 +1855,7 @@ class AgyFilesWindow(QMainWindow):
 
         # Center dual-pane splitter
         default_view = self.settings.get("default_view_mode", "details")
+        init_icon_sz = max(48, min(256, int(self.settings.get("icon_grid_size", 128))))
         self.pane_split = QSplitter(Qt.Orientation.Horizontal, top_split)
         self.panes = [
             FilePane(
@@ -1271,6 +1864,7 @@ class AgyFilesWindow(QMainWindow):
                 lambda: self.settings.get("show_hidden", False),
                 bridge=self.bridge,
                 view_mode=default_view,
+                icon_grid_size=init_icon_sz,
             ),
             FilePane(
                 init_dir,
@@ -1278,16 +1872,26 @@ class AgyFilesWindow(QMainWindow):
                 lambda: self.settings.get("show_hidden", False),
                 bridge=self.bridge,
                 view_mode=default_view,
+                icon_grid_size=init_icon_sz,
             ),
         ]
         for idx, p in enumerate(self.panes):
             p.selection_changed.connect(self._update_preview)
+            p.selection_summary_changed.connect(self._update_status_summary)
             p.activated_dir.connect(lambda d, i=idx: self._on_dir_changed(i, d))
             p.focused_in.connect(lambda i=idx: self._set_active_pane(i))
             p.quick_look_requested.connect(self.open_quick_look)
             p.files_drop_requested.connect(self._handle_files_dropped)
             p.file_open_requested.connect(self._open_file_external)
             p.context_requested.connect(lambda gpos, target, pane=p: self._pane_context_menu(pane, gpos, target))
+            p.move_to_requested.connect(self._move_selected_to_folder)
+            p.copy_to_requested.connect(self._copy_selected_to_folder)
+            p.delete_requested.connect(lambda: self._delete_selected(permanent=False))
+            p.import_by_date_requested.connect(self._open_import_by_date)
+            p.restore_trash_requested.connect(self._restore_selected_trash)
+            p.empty_trash_requested.connect(self._empty_trash)
+            p.eject_device_requested.connect(self._eject_device_by_path)
+            p.zoom_changed.connect(self._set_icon_zoom_all)
             self.pane_split.addWidget(p)
         self.panes[1].hide()
 
@@ -1362,7 +1966,38 @@ class AgyFilesWindow(QMainWindow):
             w.hide()
             self.statusBar().addPermanentWidget(w)
 
-        self.statusBar().showMessage("Ready (KDE Breeze Native)")
+        # Dolphin-style Icon Size Zoom Slider on the right of the status bar
+        self.zoom_widget = QWidget()
+        zl = QHBoxLayout(self.zoom_widget)
+        zl.setContentsMargins(6, 0, 4, 0)
+        zl.setSpacing(4)
+        self.btn_zoom_out = QToolButton()
+        self.btn_zoom_out.setText("−")
+        self.btn_zoom_out.setAutoRaise(True)
+        self.btn_zoom_out.setToolTip("Smaller icons (Ctrl+-)")
+        self.btn_zoom_out.clicked.connect(lambda: self._step_icon_zoom(-16))
+        self.zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self.zoom_slider.setRange(48, 256)
+        self.zoom_slider.setSingleStep(16)
+        self.zoom_slider.setPageStep(32)
+        self.zoom_slider.setFixedWidth(110)
+        self.zoom_slider.setValue(init_icon_sz)
+        self.zoom_slider.setToolTip("Icon grid size")
+        self.zoom_slider.valueChanged.connect(self._set_icon_zoom_all)
+        self.btn_zoom_in = QToolButton()
+        self.btn_zoom_in.setText("+")
+        self.btn_zoom_in.setAutoRaise(True)
+        self.btn_zoom_in.setToolTip("Larger icons (Ctrl++)")
+        self.btn_zoom_in.clicked.connect(lambda: self._step_icon_zoom(16))
+        self.lbl_zoom_px = QLabel(f"{init_icon_sz} px")
+        self.lbl_zoom_px.setMinimumWidth(44)
+        zl.addWidget(self.btn_zoom_out)
+        zl.addWidget(self.zoom_slider)
+        zl.addWidget(self.btn_zoom_in)
+        zl.addWidget(self.lbl_zoom_px)
+        self.statusBar().addPermanentWidget(self.zoom_widget)
+
+        self._update_status_summary()
 
     def _build_menus_and_toolbar(self) -> None:
         mb = self.menuBar()
@@ -1419,18 +2054,20 @@ class AgyFilesWindow(QMainWindow):
 
         m_view.addSeparator()
         view_grp = QActionGroup(self)
-        for mode_key, label in (
-            ("details", "Details View"),
-            ("compact", "Compact View"),
-            ("icons", "Icon Grid View"),
-            ("columns", "Miller Columns View"),
+        self._view_mode_actions = {}
+        for mode_key, label, icon_name in (
+            ("icons", "Icon Grid View", "view-list-icons"),
+            ("compact", "Compact View", "view-list-text"),
+            ("details", "Details View", "view-list-details"),
+            ("columns", "Miller Columns View", "view-file-columns"),
         ):
-            act = QAction(label, self)
+            act = QAction(QIcon.fromTheme(icon_name), label, self)
             act.setCheckable(True)
             act.setChecked(self.active_pane().view_mode == mode_key)
-            act.triggered.connect(lambda _=False, m=mode_key: self.active_pane().set_view_mode(m))
+            act.triggered.connect(lambda _=False, m=mode_key: self._set_active_view_mode(m))
             view_grp.addAction(act)
             m_view.addAction(act)
+            self._view_mode_actions[mode_key] = act
 
         m_view.addSeparator()
         self.act_hidden = QAction("Show Hidden Files", self)
@@ -1528,6 +2165,9 @@ class AgyFilesWindow(QMainWindow):
         tb.addAction(self.act_undo)
         tb.addAction(self.act_bulk_rename)
         tb.addSeparator()
+        for mode_key in ("icons", "compact", "details", "columns"):
+            tb.addAction(self._view_mode_actions[mode_key])
+        tb.addSeparator()
         tb.addAction(self.act_split)
         tb.addAction(self.act_preview)
         tb.addAction(self.act_console)
@@ -1547,6 +2187,51 @@ class AgyFilesWindow(QMainWindow):
         self.act_undo.setShortcut(QKeySequence(self.settings.get("shortcut_undo", "Ctrl+Z")))
         self.act_bulk_rename.setShortcut(QKeySequence(self.settings.get("shortcut_rename", "F2")))
         self.act_settings.setShortcut(QKeySequence(self.settings.get("shortcut_settings", "Ctrl+,")))
+        if not hasattr(self, "_act_zoom_in"):
+            self._act_zoom_in = QAction(self)
+            self._act_zoom_in.setShortcuts([QKeySequence("Ctrl++"), QKeySequence("Ctrl+=")])
+            self._act_zoom_in.triggered.connect(lambda: self._step_icon_zoom(16))
+            self.addAction(self._act_zoom_in)
+            self._act_zoom_out = QAction(self)
+            self._act_zoom_out.setShortcut(QKeySequence("Ctrl+-"))
+            self._act_zoom_out.triggered.connect(lambda: self._step_icon_zoom(-16))
+            self.addAction(self._act_zoom_out)
+            self._act_zoom_reset = QAction(self)
+            self._act_zoom_reset.setShortcut(QKeySequence("Ctrl+0"))
+            self._act_zoom_reset.triggered.connect(lambda: self._set_icon_zoom_all(128))
+            self.addAction(self._act_zoom_reset)
+
+    def _set_active_view_mode(self, mode: str) -> None:
+        self.active_pane().set_view_mode(mode)
+        for key, act in self._view_mode_actions.items():
+            act.setChecked(key == mode)
+
+    def _step_icon_zoom(self, delta: int) -> None:
+        self._set_icon_zoom_all(int(self.zoom_slider.value()) + delta)
+
+    def _set_icon_zoom_all(self, px: int) -> None:
+        px = max(48, min(256, int(px)))
+        if hasattr(self, "zoom_slider") and self.zoom_slider.value() != px:
+            self.zoom_slider.blockSignals(True)
+            self.zoom_slider.setValue(px)
+            self.zoom_slider.blockSignals(False)
+        if hasattr(self, "lbl_zoom_px"):
+            self.lbl_zoom_px.setText(f"{px} px")
+        for p in self.panes:
+            p.set_icon_size(px)
+        self.settings["icon_grid_size"] = px
+        save_settings(self.settings)
+
+    def _update_status_summary(self) -> None:
+        pane = self.active_pane()
+        total_items = pane.model.rowCount()
+        sel_count, sel_bytes = pane.selection_stats()
+        if sel_count > 0:
+            self.statusBar().showMessage(
+                f"{total_items} items • {sel_count} selected ({format_size(sel_bytes)})"
+            )
+        else:
+            self.statusBar().showMessage(f"{total_items} items")
 
     def active_pane(self) -> FilePane:
         return self.panes[self.active_pane_idx]
@@ -1584,13 +2269,31 @@ class AgyFilesWindow(QMainWindow):
 
     def open_quick_look(self, target: str) -> None:
         is_dark = QApplication.instance().palette().color(QPalette.ColorRole.Window).lightness() < 128
+        pane = self.active_pane()
+        siblings = [e.path_str for e in pane.model.entries if not e.is_dir]
+        if target not in siblings:
+            siblings = [target]
         dlg = QuickLookDialog(
             target,
             mol_cmd=self.settings.get("cmd_mol", "agymolden"),
             dark=is_dark,
             parent=self,
+            siblings=siblings,
         )
+        dlg.toggle_select_requested.connect(self._toggle_select_path)
+        dlg.delete_requested.connect(lambda p: self._delete_paths_list([p], permanent=False))
         dlg.exec()
+
+    def _toggle_select_path(self, raw_path: str) -> None:
+        pane = self.active_pane()
+        view = pane.active_view()
+        if not isinstance(view, QAbstractItemView):
+            return
+        row = pane.model._row_by_path.get(raw_path)
+        if row is not None and view.selectionModel() is not None:
+            idx = pane.model.index(row, 0)
+            view.selectionModel().select(idx, QItemSelectionModel.SelectionFlag.Toggle)
+            pane._on_selection_changed()
 
     def _toggle_hidden(self) -> None:
         self.settings["show_hidden"] = not self.settings.get("show_hidden", False)
@@ -1743,9 +2446,33 @@ class AgyFilesWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _prompt_drop_action(self, sources: list[str], dest_dir: str) -> Optional[int]:
+        """Show Dolphin-style Move / Copy / Cancel menu at cursor on plain drop."""
+        menu = QMenu(self)
+        n = len(sources)
+        lbl = f"{n} item(s)"
+        act_move = menu.addAction(QIcon.fromTheme("edit-cut"), f"Move Here ({lbl})")
+        act_copy = menu.addAction(QIcon.fromTheme("edit-copy"), f"Copy Here ({lbl})")
+        menu.addSeparator()
+        act_cancel = menu.addAction(QIcon.fromTheme("dialog-cancel"), "Cancel")
+        chosen = menu.exec(QCursor.pos())
+        if chosen == act_move:
+            return int(Qt.DropAction.MoveAction.value)
+        if chosen == act_copy:
+            return int(Qt.DropAction.CopyAction.value)
+        if chosen == act_cancel or chosen is None:
+            return None
+        return None
+
     def _handle_files_dropped(self, sources: list[str], dest_dir: str, action_int: int) -> None:
-        if not sources or is_virtual_archive_path(dest_dir):
+        sources = filter_valid_drop_sources(sources, dest_dir, action_int)
+        if not sources:
             return
+        if action_int == DROP_ACTION_ASK:
+            chosen = self._prompt_drop_action(sources, dest_dir)
+            if chosen is None:
+                return
+            action_int = chosen
         is_move = action_int == int(Qt.DropAction.MoveAction.value)
         if self.bridge.is_available():
             try:
@@ -1871,10 +2598,16 @@ class AgyFilesWindow(QMainWindow):
                 QMessageBox.warning(self, "Remote Mount", str(exc))
 
     def _open_file_external(self, raw_path: str) -> None:
-        from agy_ipc import open_in_agemacs, open_in_agymolden
+        from agy_ipc import open_in_agemacs, open_in_agymolden, open_in_agypdf
 
         p = Path(raw_path)
         ext = p.suffix.lower()
+        if ext == ".pdf":
+            try:
+                open_in_agypdf(str(p), configured_cmd=self.settings.get("cmd_pdf", "agypdf"))
+                return
+            except Exception:
+                pass
         mol_exts = {f".{e.strip().lstrip('.').lower()}" for e in self.settings.get("mol_extensions", [])} | set(MOLECULE_EXTS) | {".gro", ".pqr", ".fchk"}
         ed_exts = {f".{e.strip().lstrip('.').lower()}" for e in self.settings.get("editor_extensions", [])}
         if ext in mol_exts:
@@ -1884,6 +2617,86 @@ class AgyFilesWindow(QMainWindow):
             open_in_agemacs(files=[str(p)], configured_cmd=self.settings.get("cmd_editor", "agemacs"))
             return
         subprocess.Popen(["xdg-open", str(p)])
+
+    def _open_in_agyops(self) -> None:
+        from agy_ipc import open_in_agyops
+
+        try:
+            open_in_agyops("show", configured_cmd=self.settings.get("cmd_ops", "agyops"))
+        except Exception as exc:
+            QMessageBox.warning(self, "AgyOps", str(exc))
+
+    def _maybe_expand_live_photos(self, paths: list[str]) -> list[str]:
+        pane = self.active_pane()
+        if pane.chk_pair_live.isChecked() and is_iphone_path(pane.current_dir):
+            return expand_live_photo_pairs(paths)
+        return paths
+
+    def _open_import_by_date(self) -> None:
+        pane = self.active_pane()
+        sources = [str(p) for p in pane.selected_paths() if p.is_file()]
+        if not sources:
+            sources = [
+                e.path_str
+                for e in pane.model.entries
+                if not e.is_dir and not e.is_virtual and Path(e.name).suffix.lower() in MEDIA_EXTS
+            ]
+        if not sources:
+            QMessageBox.information(
+                self, "Import by Date", "No photos or videos selected in this folder."
+            )
+            return
+        dlg = ImportByDateDialog(
+            sources,
+            default_dest=str(Path.home() / "Pictures"),
+            pair_live_photos=pane.chk_pair_live.isChecked(),
+            parent=self,
+        )
+
+        def _done(summary: dict) -> None:
+            dest = summary.get("dest", "")
+            parts = [f"Imported {summary['copied']} file(s)"]
+            if summary.get("skipped"):
+                parts.append(f"skipped {summary['skipped']}")
+            if summary.get("errors"):
+                parts.append(f"{len(summary['errors'])} error(s)")
+            msg = ", ".join(parts) + (f" → {dest}" if dest else "")
+            if summary.get("cancelled"):
+                msg = f"Import cancelled ({msg})"
+            self.statusBar().showMessage(msg, 6000)
+            for p in self.panes:
+                p.refresh()
+            if summary.get("errors"):
+                QMessageBox.warning(self, "Import by Date", "\n".join(summary["errors"][:10]))
+
+        dlg.import_finished.connect(_done)
+        dlg.exec()
+
+    def _restore_selected_trash(self) -> None:
+        paths = [str(p) for p in self.active_pane().selected_paths()]
+        if not paths:
+            QMessageBox.information(self, "Restore from Trash", "Select one or more trashed items to restore.")
+            return
+        restored, errs = restore_trash_files(paths)
+        if errs:
+            QMessageBox.warning(self, "Restore from Trash", "\n".join(errs[:10]))
+        self.active_pane().refresh()
+        self.statusBar().showMessage(f"Restored {restored} item(s) from Trash.", 3500)
+
+    def _empty_trash(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Empty Trash",
+            "Permanently delete all items in Trash?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        removed, errs = empty_trash()
+        if errs:
+            QMessageBox.warning(self, "Empty Trash", "\n".join(errs[:10]))
+        self.active_pane().refresh()
+        self.statusBar().showMessage(f"Emptied Trash ({removed} item(s) deleted).", 3500)
 
     def _update_preview(self, raw_path: str) -> None:
         if is_virtual_archive_path(raw_path):
@@ -1952,16 +2765,10 @@ class AgyFilesWindow(QMainWindow):
                             return
             except Exception:
                 pass
-        if ext in IMAGE_EXTS:
-            pix = QPixmap(str(path))
+        if ext in VIEW_IMAGE_EXTS:
+            pix = load_oriented_pixmap(str(path), 300, 220)
             if not pix.isNull():
-                self.preview_img.setPixmap(
-                    pix.scaled(
-                        QSize(300, 220),
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
+                self.preview_img.setPixmap(pix)
                 self.preview_img.show()
                 self.preview_text.setPlainText(
                     f"Image: {pix.width()} x {pix.height()} px\nSize: {format_size(path.stat().st_size)}"
@@ -2081,6 +2888,8 @@ class AgyFilesWindow(QMainWindow):
         act_ed = menu.addAction(QIcon.fromTheme("accessories-text-editor"), "Open in Agemacs")
         act_mol = menu.addAction(QIcon.fromTheme("applications-science"), "Open in AgyMol")
         act_rename = menu.addAction(QIcon.fromTheme("edit-rename"), "Bulk Rename...")
+        act_move_to = menu.addAction(QIcon.fromTheme("edit-cut"), "Move To…")
+        act_copy_to = menu.addAction(QIcon.fromTheme("edit-copy"), "Copy To…")
         act_copy_other = None
         act_move_other = None
         act_rsync_other = None
@@ -2092,7 +2901,14 @@ class AgyFilesWindow(QMainWindow):
         act_compress = menu.addAction(QIcon.fromTheme("archive-insert"), "Compress to .tar.gz")
         menu.addSeparator()
         act_copy_path = menu.addAction(QIcon.fromTheme("edit-copy"), "Copy Path")
-        act_trash = menu.addAction(QIcon.fromTheme("user-trash"), "Move to Trash")
+        on_dev = any(is_device_or_fuse_mount(lp) for lp in local_paths)
+        act_trash = None
+        act_del_perm = None
+        if on_dev:
+            act_del_perm = menu.addAction(QIcon.fromTheme("edit-delete"), "Delete from Device (Permanent)")
+        else:
+            act_trash = menu.addAction(QIcon.fromTheme("user-trash"), "Move to Trash")
+            act_del_perm = menu.addAction(QIcon.fromTheme("edit-delete"), "Delete Permanently")
 
         chosen = menu.exec(global_pos)
         if chosen is None:
@@ -2111,6 +2927,10 @@ class AgyFilesWindow(QMainWindow):
             open_in_agymolden(str(target), configured_cmd=self.settings.get("cmd_mol", "agymolden"))
         elif chosen == act_rename:
             self._open_bulk_rename()
+        elif chosen == act_move_to:
+            self._move_selected_to_folder(local_paths)
+        elif chosen == act_copy_to:
+            self._copy_selected_to_folder(local_paths)
         elif chosen == act_copy_other:
             self._handle_files_dropped(
                 local_paths, self.other_pane().current_dir, int(Qt.DropAction.CopyAction.value)
@@ -2131,13 +2951,9 @@ class AgyFilesWindow(QMainWindow):
         elif chosen == act_copy_path:
             QApplication.clipboard().setText(str(target))
         elif chosen == act_trash:
-            moved = 0
-            for lp in local_paths:
-                if move_to_trash(Path(lp)):
-                    moved += 1
-            if moved:
-                self.statusBar().showMessage(f"Moved {moved} item(s) to Trash.", 3000)
-                pane.refresh()
+            self._delete_paths_list(local_paths, permanent=False)
+        elif chosen == act_del_perm:
+            self._delete_paths_list(local_paths, permanent=True)
 
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self.settings, self)
@@ -2321,25 +3137,119 @@ class AgyFilesWindow(QMainWindow):
                 except Exception as exc:
                     QMessageBox.warning(self, "Rsync", str(exc))
 
-    def _delete_selected(self, permanent: bool = False) -> None:
-        paths = [str(p) for p in self.active_pane().selected_paths()]
+    def _smart_dest_dir(self, paths: list[str]) -> str:
+        pics = Path.home() / "Pictures"
+        media_hits = sum(1 for p in paths if Path(p).suffix.lower() in MEDIA_EXTS)
+        if (any(is_iphone_path(p) for p in paths) or (paths and media_hits * 2 >= len(paths))) and pics.is_dir():
+            return str(pics)
+        cur = self.active_pane().current_dir_path()
+        if cur is not None and cur.parent.is_dir():
+            return str(cur.parent)
+        return str(Path.home())
+
+    def _move_selected_to_folder(self, paths: Optional[list[str]] = None) -> None:
+        targets = paths if paths is not None else [str(p) for p in self.active_pane().selected_paths()]
+        if not targets:
+            return
+        targets = self._maybe_expand_live_photos(targets)
+        dest = QFileDialog.getExistingDirectory(
+            self, f"Move {len(targets)} item(s) to Folder", self._smart_dest_dir(targets)
+        )
+        if not dest:
+            return
+        self._handle_files_dropped(targets, dest, int(Qt.DropAction.MoveAction.value))
+
+    def _copy_selected_to_folder(self, paths: Optional[list[str]] = None) -> None:
+        targets = paths if paths is not None else [str(p) for p in self.active_pane().selected_paths()]
+        if not targets:
+            return
+        targets = self._maybe_expand_live_photos(targets)
+        dest = QFileDialog.getExistingDirectory(
+            self, f"Copy {len(targets)} item(s) to Folder", self._smart_dest_dir(targets)
+        )
+        if not dest:
+            return
+        self._handle_files_dropped(targets, dest, int(Qt.DropAction.CopyAction.value))
+
+    def _delete_paths_list(self, paths: list[str], permanent: bool = False) -> None:
         if not paths:
             return
-        verb = "PERMANENTLY DELETE" if permanent else "Move to Trash"
+        on_device = any(is_device_or_fuse_mount(p) for p in paths)
+        eff_perm = permanent or on_device
+        total_bytes = 0
+        for p in paths:
+            try:
+                if os.path.isfile(p):
+                    total_bytes += os.path.getsize(p)
+            except OSError:
+                pass
+        sample = "\n".join(f"  • {Path(p).name}" for p in paths[:5])
+        if len(paths) > 5:
+            sample += f"\n  … and {len(paths) - 5} more"
+        if on_device and not permanent:
+            verb = "Delete from Device (Permanent)"
+            prompt = (
+                f"iPhone / removable device storage does not support Trash.\n"
+                f"Permanently delete {len(paths)} item(s) ({format_size(total_bytes)})?\n\n{sample}"
+            )
+        elif eff_perm:
+            verb = "PERMANENTLY DELETE"
+            prompt = f"Permanently delete {len(paths)} item(s) ({format_size(total_bytes)})?\n\n{sample}"
+        else:
+            verb = "Move to Trash"
+            prompt = f"Move {len(paths)} item(s) ({format_size(total_bytes)}) to Trash?\n\n{sample}"
+
         ans = QMessageBox.question(
             self,
             verb,
-            f"{verb} {len(paths)} item(s)?",
+            prompt,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
-        try:
-            self.bridge.call("clean.trash", {"paths": paths, "permanent": permanent})
+
+        if self.bridge.is_available():
+            try:
+                self.bridge.call("clean.trash", {"paths": paths, "permanent": eff_perm})
+                self.active_pane().refresh()
+                self.statusBar().showMessage(f"{verb}: {len(paths)} item(s)", 3000)
+                return
+            except Exception as exc:
+                if not eff_perm:
+                    fb = QMessageBox.question(
+                        self,
+                        "Trash Failed",
+                        f"Could not move items to Trash:\n{exc}\n\nPermanently delete instead?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    )
+                    if fb == QMessageBox.StandardButton.Yes:
+                        self._delete_paths_list(paths, permanent=True)
+                    return
+                QMessageBox.warning(self, verb, str(exc))
+                return
+
+        removed = 0
+        for p in paths:
+            try:
+                if eff_perm:
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        shutil.rmtree(p)
+                    else:
+                        os.unlink(p)
+                    removed += 1
+                elif move_to_trash(Path(p)):
+                    removed += 1
+            except OSError as exc:
+                QMessageBox.warning(self, verb, f"{Path(p).name}: {exc}")
+        if removed:
             self.active_pane().refresh()
-            self.statusBar().showMessage(f"{verb}: {len(paths)} item(s)", 3000)
-        except Exception as exc:
-            QMessageBox.warning(self, verb, str(exc))
+            self.statusBar().showMessage(f"{verb}: {removed} item(s)", 3000)
+
+    def _delete_selected(self, permanent: bool = False) -> None:
+        paths = [str(p) for p in self.active_pane().selected_paths()]
+        if paths:
+            paths = self._maybe_expand_live_photos(paths)
+        self._delete_paths_list(paths, permanent=permanent)
 
     def _copy_selected_paths(self) -> None:
         paths = [str(p) for p in self.active_pane().selected_paths()]
@@ -2794,7 +3704,7 @@ class AgyFilesWindow(QMainWindow):
             if not isinstance(msg, dict):
                 continue
             action = msg.get("action")
-            if action == "reveal":
+            if action in ("reveal", "open"):
                 target = Path(str(msg.get("path") or "")).expanduser()
                 if target.is_dir():
                     self.active_pane().navigate(target)
@@ -2806,6 +3716,23 @@ class AgyFilesWindow(QMainWindow):
                         idx = self.active_pane().model.index(row, 0)
                         view.setCurrentIndex(idx)
                         view.scrollTo(idx)
+                if self.isMinimized():
+                    self.showNormal()
+                self.raise_()
+                self.activateWindow()
+            elif action == "open_tab":
+                raw_p = str(msg.get("path") or "").strip()
+                if raw_p:
+                    target = Path(raw_p).expanduser()
+                    if target.is_dir() and str(target.resolve()) != self.active_pane().current_dir:
+                        self.active_pane().add_tab(target)
+                    elif target.parent.is_dir():
+                        self.active_pane().navigate(target.parent)
+                if self.isMinimized():
+                    self.showNormal()
+                self.raise_()
+                self.activateWindow()
+            elif action == "focus":
                 if self.isMinimized():
                     self.showNormal()
                 self.raise_()
@@ -2831,10 +3758,19 @@ class AgyFilesWindow(QMainWindow):
             ("Desktop", "user-desktop", str(Path.home() / "Desktop")),
             ("Documents", "folder-documents", str(Path.home() / "Documents")),
             ("Downloads", "folder-downloads", str(Path.home() / "Downloads")),
+            ("Pictures", "folder-pictures", str(Path.home() / "Pictures")),
+            ("Videos", "folder-videos", str(Path.home() / "Videos")),
         ]
+        if supports_browsable_trash():
+            defaults.append(("Trash", "user-trash", str(trash_files_dir())))
         seen: set[str] = set()
         for label, icon_name, raw in defaults:
-            if Path(raw).is_dir():
+            if label == "Trash" or Path(raw).is_dir():
+                if label == "Trash":
+                    try:
+                        Path(raw).mkdir(parents=True, exist_ok=True)
+                    except OSError:
+                        continue
                 it = QListWidgetItem(QIcon.fromTheme(icon_name), label)
                 it.setData(Qt.ItemDataRole.UserRole, raw)
                 self.places_list.addItem(it)
@@ -2845,6 +3781,117 @@ class AgyFilesWindow(QMainWindow):
                 it.setData(Qt.ItemDataRole.UserRole, raw)
                 self.places_list.addItem(it)
                 seen.add(raw)
+
+    def _refresh_devices_async(self) -> None:
+        if self._device_scan_in_flight:
+            return
+        self._device_scan_in_flight = True
+
+        def _worker() -> None:
+            try:
+                devs = discover_all_devices()
+            except Exception:
+                devs = []
+            finally:
+                self._device_scan_in_flight = False
+            try:
+                self.devices_refreshed.emit(devs)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_devices_refreshed(self, devs: list) -> None:
+        self.devices_list.clear()
+        for dev in devs:
+            icon_name = (
+                "phone"
+                if dev.kind == "iphone"
+                else ("camera-photo" if dev.kind == "camera" else "drive-removable-media")
+            )
+            ic = QIcon.fromTheme(icon_name)
+            if ic.isNull():
+                ic = QIcon.fromTheme("drive-removable-media")
+            suffix = "" if dev.mounted else " (Click to mount)"
+            it = QListWidgetItem(ic, f"{dev.name}{suffix}")
+            it.setData(Qt.ItemDataRole.UserRole, dev)
+            it.setToolTip(dev.mount_point or dev.kio_url or dev.udid or dev.name)
+            self.devices_list.addItem(it)
+
+    def _on_device_item_clicked(self, item: QListWidgetItem) -> None:
+        dev = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(dev, DeviceEntry):
+            return
+        if dev.mounted and dev.mount_point and Path(dev.mount_point).is_dir():
+            if dev.kind == "iphone":
+                dest = find_best_photo_dir(dev.mount_point)
+                self.active_pane().set_view_mode("icons", refresh_now=False)
+                self.active_pane().navigate(dest)
+            else:
+                self.active_pane().navigate(dev.mount_point)
+            return
+
+        self.statusBar().showMessage(f"Mounting {dev.name}…")
+
+        def _mount_bg() -> None:
+            mp, err = mount_device(dev)
+            try:
+                self.device_mount_done.emit(dev, mp or "", err or "")
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_mount_bg, daemon=True).start()
+
+    def _on_device_mount_done(self, dev: DeviceEntry, mp: str, err: str) -> None:
+        self._refresh_devices_async()
+        if not mp:
+            QMessageBox.information(self, f"Connect {dev.name}", err or f"Could not mount {dev.name}.")
+            self.statusBar().showMessage(f"Failed to mount {dev.name}", 4000)
+            return
+        dest = find_best_photo_dir(mp) if dev.kind == "iphone" else Path(mp)
+        if dev.kind == "iphone":
+            self._set_active_view_mode("icons")
+            if self.zoom_slider.value() < 128:
+                self._set_icon_zoom_all(128)
+        self.active_pane().navigate(dest)
+        self.statusBar().showMessage(f"Connected {dev.name} → {dest}", 4500)
+
+    def _devices_context_menu(self, pos) -> None:
+        it = self.devices_list.itemAt(pos)
+        if it is None:
+            return
+        dev = it.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(dev, DeviceEntry):
+            return
+        menu = QMenu(self)
+        act_photos = menu.addAction(QIcon.fromTheme("view-list-icons"), "Open Photos (Icon Grid)")
+        act_root = menu.addAction(QIcon.fromTheme("folder-open"), "Open Root Folder")
+        act_eject = menu.addAction(QIcon.fromTheme("media-eject"), "Unmount / Eject") if dev.mounted else None
+        chosen = menu.exec(self.devices_list.mapToGlobal(pos))
+        if chosen == act_photos:
+            self._on_device_item_clicked(it)
+        elif chosen == act_root and dev.mounted and dev.mount_point:
+            self.active_pane().navigate(dev.mount_point)
+        elif act_eject is not None and chosen == act_eject:
+            ok, msg = unmount_device(dev)
+            self.statusBar().showMessage(msg, 4500)
+            if not ok:
+                QMessageBox.warning(self, "Unmount Device", msg)
+            self._refresh_devices_async()
+
+    def _eject_device_by_path(self, current_path: str) -> None:
+        for i in range(self.devices_list.count()):
+            dev = self.devices_list.item(i).data(Qt.ItemDataRole.UserRole)
+            if isinstance(dev, DeviceEntry) and dev.mount_point and current_path.startswith(dev.mount_point):
+                ok, msg = unmount_device(dev)
+                self.statusBar().showMessage(msg, 4500)
+                if not ok:
+                    QMessageBox.warning(self, "Eject Device", msg)
+                elif current_path.startswith(dev.mount_point):
+                    self.active_pane().navigate(Path.home())
+                self._refresh_devices_async()
+                return
+        self.statusBar().showMessage("No ejectable device matched the current folder.", 3000)
 
     def _pin_current_place(self) -> None:
         cur = str(self.active_pane().current_dir)
@@ -2870,8 +3917,27 @@ class AgyFilesWindow(QMainWindow):
             save_settings(self.settings)
             self._refresh_places_list()
 
+    def _ensure_folder_tree_loaded(self) -> None:
+        if self.fs_tree_model is not None:
+            return
+        mdl = QFileSystemModel(self)
+        mdl.setFilter(QDir.Filter.Dirs | QDir.Filter.NoDotAndDotDot)
+        mdl.setRootPath(str(Path.home()))
+        self.fs_tree_model = mdl
+        self.folder_tree.setModel(mdl)
+        self.folder_tree.setRootIndex(mdl.index(str(Path.home())))
+        for col in (1, 2, 3):
+            self.folder_tree.setColumnHidden(col, True)
+        self.folder_tree.clicked.connect(
+            lambda idx: self.active_pane().navigate(self.fs_tree_model.filePath(idx))
+            if self.fs_tree_model is not None
+            else None
+        )
+
     def _toggle_folder_tree(self) -> None:
         vis = not self.folder_tree.isVisible()
+        if vis:
+            self._ensure_folder_tree_loaded()
         self.folder_tree.setVisible(vis)
         self.btn_toggle_tree.setText("▾" if vis else "▸")
 
@@ -2882,6 +3948,10 @@ class AgyFilesWindow(QMainWindow):
                 self._last_dir_path.write_text(str(self.active_pane().current_dir), encoding="utf-8")
             except Exception:
                 pass
+        try:
+            self._devices_timer.stop()
+        except Exception:
+            pass
         try:
             if self._companion_server is not None:
                 self._companion_server.close()
@@ -2914,20 +3984,39 @@ def parse_cli_args(argv: list[str]) -> tuple[Optional[Path], Optional[Path]]:
             val = argv[i].strip()
             if val:
                 last_dir_path = Path(val)
-        elif not arg.startswith("-") and start is None and os.path.isdir(arg):
-            start = Path(arg)
+        elif not arg.startswith("-") and start is None:
+            if os.path.isdir(arg):
+                start = Path(arg)
+            elif arg.startswith(("afc://", "mtp://", "camera://")):
+                mp, _err = mount_kio_url(arg)
+                if mp and os.path.isdir(mp):
+                    start = find_best_photo_dir(mp) if arg.startswith("afc://") else Path(mp)
         i += 1
     return start, last_dir_path
+
+
+def has_new_window_flag(argv: list[str]) -> bool:
+    return "--new-window" in argv
 
 
 def main() -> int:
     from native_style import configure_platform_env, polish_kde_hig_window
 
     configure_platform_env()
+    start, last_dir_path = parse_cli_args(sys.argv[1:])
+    # Single-instance fast path: reuse running AgyFiles (<30 ms) unless --new-window or --last-dir-path
+    if not has_new_window_flag(sys.argv[1:]) and last_dir_path is None:
+        try:
+            from agy_ipc import AGYFILES_IPC, send_ipc
+
+            payload = {"action": "open_tab", "path": str(start) if start else ""}
+            if send_ipc(AGYFILES_IPC, payload):
+                return 0
+        except Exception:
+            pass
     app = QApplication(sys.argv)
     app.setApplicationName("agyfiles")
     app.setDesktopFileName("agyfiles")
-    start, last_dir_path = parse_cli_args(sys.argv[1:])
     win = AgyFilesWindow(start, last_dir_path=last_dir_path)
     polish_kde_hig_window(win)
     win.show()

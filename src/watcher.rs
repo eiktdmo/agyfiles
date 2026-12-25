@@ -1,8 +1,10 @@
+#![cfg_attr(not(feature = "egui-ui"), allow(dead_code))]
 use crate::git_status::is_remote_mount;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct DirWatcher {
@@ -14,16 +16,28 @@ pub struct DirWatcher {
 
 impl DirWatcher {
     pub fn new() -> Self {
+        Self::with_notifier(None)
+    }
+
+    pub fn with_notifier(notifier: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         let (tx, rx) = mpsc::channel::<PathBuf>();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
+                let mut sent = false;
                 for p in ev.paths {
                     let dir = if p.is_dir() {
                         p
                     } else {
                         p.parent().map(|d| d.to_path_buf()).unwrap_or(p)
                     };
-                    let _ = tx.send(dir);
+                    if tx.send(dir).is_ok() {
+                        sent = true;
+                    }
+                }
+                if sent {
+                    if let Some(ref cb) = notifier {
+                        cb();
+                    }
                 }
             }
         })
@@ -35,6 +49,25 @@ impl DirWatcher {
             watched: HashSet::new(),
             pending: HashMap::new(),
         }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn drain_incoming(&mut self) -> bool {
+        let now = Instant::now();
+        while let Ok(dir) = self.rx.try_recv() {
+            if self.watched.contains(&dir) {
+                self.pending.insert(dir, now);
+            } else if let Some(parent) = dir.parent() {
+                let p = parent.to_path_buf();
+                if self.watched.contains(&p) {
+                    self.pending.insert(p, now);
+                }
+            }
+        }
+        !self.pending.is_empty()
     }
 
     pub fn watch_dirs(&mut self, dirs: &[PathBuf]) {

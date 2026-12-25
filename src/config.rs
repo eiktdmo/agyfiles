@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "egui-ui"), allow(dead_code))]
 use crate::remote::{CustomVpn, RemoteProfile};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};

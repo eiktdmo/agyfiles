@@ -1,3 +1,4 @@
+#[cfg(feature = "egui-ui")]
 use eframe::egui::Color32;
 use regex::Regex;
 use std::sync::OnceLock;
@@ -14,23 +15,29 @@ pub enum HighlightKind {
 }
 
 impl HighlightKind {
-    pub fn color(self, dark: bool) -> Color32 {
+    pub fn rgb(self, dark: bool) -> (u8, u8, u8) {
         match (self, dark) {
-            (Self::Normal, true) => Color32::from_rgb(201, 209, 217),
-            (Self::Normal, false) => Color32::from_rgb(31, 35, 40),
-            (Self::Error, true) => Color32::from_rgb(255, 123, 114),
-            (Self::Error, false) => Color32::from_rgb(207, 34, 46),
-            (Self::Warning, true) => Color32::from_rgb(210, 153, 34),
-            (Self::Warning, false) => Color32::from_rgb(154, 103, 0),
-            (Self::Success, true) => Color32::from_rgb(63, 185, 80),
-            (Self::Success, false) => Color32::from_rgb(17, 99, 41),
-            (Self::Url, true) => Color32::from_rgb(88, 166, 255),
-            (Self::Url, false) => Color32::from_rgb(9, 105, 218),
-            (Self::IpAddr, true) => Color32::from_rgb(57, 197, 207),
-            (Self::IpAddr, false) => Color32::from_rgb(27, 124, 131),
-            (Self::ToolKeyword, true) => Color32::from_rgb(188, 140, 255),
-            (Self::ToolKeyword, false) => Color32::from_rgb(130, 80, 223),
+            (Self::Normal, true) => (201, 209, 217),
+            (Self::Normal, false) => (31, 35, 40),
+            (Self::Error, true) => (255, 123, 114),
+            (Self::Error, false) => (207, 34, 46),
+            (Self::Warning, true) => (210, 153, 34),
+            (Self::Warning, false) => (154, 103, 0),
+            (Self::Success, true) => (63, 185, 80),
+            (Self::Success, false) => (17, 99, 41),
+            (Self::Url, true) => (88, 166, 255),
+            (Self::Url, false) => (9, 105, 218),
+            (Self::IpAddr, true) => (57, 197, 207),
+            (Self::IpAddr, false) => (27, 124, 131),
+            (Self::ToolKeyword, true) => (188, 140, 255),
+            (Self::ToolKeyword, false) => (130, 80, 223),
         }
+    }
+
+    #[cfg(feature = "egui-ui")]
+    pub fn color(self, dark: bool) -> Color32 {
+        let (r, g, b) = self.rgb(dark);
+        Color32::from_rgb(r, g, b)
     }
 }
 

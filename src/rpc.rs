@@ -1,4 +1,6 @@
+#![cfg_attr(not(feature = "egui-ui"), allow(dead_code))]
 use crate::archives;
+#[cfg(feature = "egui-ui")]
 use crate::breeze_icons::BreezeIcon;
 use crate::bulk_rename::{
     build_rename_plan, execute_rename_plan, parse_editor_rename_lines, BulkRenameMode,
@@ -33,6 +35,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
@@ -61,17 +65,23 @@ pub struct WorkerState {
     pub undo_stack: UndoStack,
     pub remote_edit: RemoteEditManager,
     pub consoles: Vec<EmbeddedConsole>,
+    pub events_subscribed: bool,
 }
 
 impl WorkerState {
     pub fn new() -> Self {
+        Self::with_notifier(None)
+    }
+
+    pub fn with_notifier(notifier: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         Self {
             config: AppConfig::load(),
-            tasks: TaskManager::new(),
-            watcher: DirWatcher::new(),
+            tasks: TaskManager::with_notifier(notifier.clone()),
+            watcher: DirWatcher::with_notifier(notifier),
             undo_stack: UndoStack::default(),
             remote_edit: RemoteEditManager::default(),
             consoles: Vec::new(),
+            events_subscribed: false,
         }
     }
 }
@@ -208,6 +218,11 @@ fn dispatch_method(state: &mut WorkerState, method: &str, params: &Value) -> Res
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
         })),
+        "events.subscribe" => {
+            let enabled = param_bool(params, "enabled", true);
+            state.events_subscribed = enabled;
+            Ok(json!({ "subscribed": state.events_subscribed }))
+        }
 
         // 1. Remote & VPN (remote.rs)
         "remote.list_vpns" => {
@@ -590,35 +605,8 @@ fn dispatch_method(state: &mut WorkerState, method: &str, params: &Value) -> Res
             Ok(json!({ "id": id }))
         }
         "tasks.poll" => {
-            let last_msg = state.tasks.poll();
-            let running = state.tasks.running_count();
-            let list: Vec<Value> = state
-                .tasks
-                .snapshots()
-                .iter()
-                .map(|t| {
-                    let (st, detail) = match &t.status {
-                        TaskStatus::Running => ("running", String::new()),
-                        TaskStatus::Completed(m) => ("completed", m.clone()),
-                        TaskStatus::Failed(m) => ("failed", m.clone()),
-                        TaskStatus::Cancelled => ("cancelled", "Cancelled".into()),
-                    };
-                    json!({
-                        "id": t.id,
-                        "label": t.label,
-                        "done": t.done,
-                        "total": t.total,
-                        "current_item": t.current_item,
-                        "status": st,
-                        "detail": detail,
-                    })
-                })
-                .collect();
-            Ok(json!({
-                "last_message": last_msg,
-                "running_count": running,
-                "tasks": list,
-            }))
+            let (_last_msg, _running, payload) = build_tasks_poll_payload(state);
+            Ok(payload)
         }
         "tasks.cancel" => {
             let id = param_u64(params, "id", 0);
@@ -714,11 +702,11 @@ fn dispatch_method(state: &mut WorkerState, method: &str, params: &Value) -> Res
             let out: Vec<Value> = spans
                 .into_iter()
                 .map(|(text, kind)| {
-                    let c = kind.color(dark);
+                    let (r, g, b) = kind.rgb(dark);
                     json!({
                         "text": text,
                         "kind": highlight_kind_label(kind),
-                        "color": format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b()),
+                        "color": format!("#{:02x}{:02x}{:02x}", r, g, b),
                     })
                 })
                 .collect();
@@ -832,18 +820,22 @@ fn dispatch_method(state: &mut WorkerState, method: &str, params: &Value) -> Res
                 .map(KdeThemeMode::from_str)
                 .unwrap_or(KdeThemeMode::SystemKde);
             let pal = load_kde_palette().unwrap_or_default();
-            let icons = [
+            #[cfg(feature = "egui-ui")]
+            let icon_count = [
                 BreezeIcon::ViewDetails,
                 BreezeIcon::ViewCompact,
                 BreezeIcon::ViewGrid,
                 BreezeIcon::ViewColumns,
                 BreezeIcon::Undo,
-            ];
+            ]
+            .len();
+            #[cfg(not(feature = "egui-ui"))]
+            let icon_count = 5usize;
             Ok(json!({
                 "mode": mode.as_str(),
                 "is_dark": pal.is_dark,
                 "accent": format!("#{:02x}{:02x}{:02x}", pal.accent.r(), pal.accent.g(), pal.accent.b()),
-                "icon_count": icons.len(),
+                "icon_count": icon_count,
             }))
         }
 
@@ -992,18 +984,117 @@ fn dispatch_method(state: &mut WorkerState, method: &str, params: &Value) -> Res
     }
 }
 
+fn build_tasks_poll_payload(state: &mut WorkerState) -> (Option<String>, usize, Value) {
+    let last_msg = state.tasks.poll();
+    let running = state.tasks.running_count();
+    let list: Vec<Value> = state
+        .tasks
+        .snapshots()
+        .iter()
+        .map(|t| {
+            let (st, detail) = match &t.status {
+                TaskStatus::Running => ("running", String::new()),
+                TaskStatus::Completed(m) => ("completed", m.clone()),
+                TaskStatus::Failed(m) => ("failed", m.clone()),
+                TaskStatus::Cancelled => ("cancelled", "Cancelled".into()),
+            };
+            json!({
+                "id": t.id,
+                "label": t.label,
+                "done": t.done,
+                "total": t.total,
+                "current_item": t.current_item,
+                "status": st,
+                "detail": detail,
+            })
+        })
+        .collect();
+    let payload = json!({
+        "last_message": last_msg,
+        "running_count": running,
+        "tasks": list,
+    });
+    (last_msg, running, payload)
+}
+
 pub fn run_worker() -> i32 {
-    let mut state = WorkerState::new();
-    let stdin = io::stdin();
+    enum WorkerSignal {
+        RpcLine(String),
+        StdinClosed,
+        Wake,
+    }
+
+    let (sig_tx, sig_rx) = mpsc::channel::<WorkerSignal>();
+    let stdin_tx = sig_tx.clone();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line_res in stdin.lock().lines() {
+            match line_res {
+                Ok(line) => {
+                    if stdin_tx.send(WorkerSignal::RpcLine(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stdin_tx.send(WorkerSignal::StdinClosed);
+    });
+
+    let wake_tx = sig_tx;
+    let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = wake_tx.send(WorkerSignal::Wake);
+    });
+
+    let mut state = WorkerState::with_notifier(Some(wake_cb));
     let mut stdout = io::stdout().lock();
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else {
-            break;
+    loop {
+        let signal = if state.events_subscribed && state.watcher.has_pending() {
+            match sig_rx.recv_timeout(Duration::from_millis(120)) {
+                Ok(s) => s,
+                Err(RecvTimeoutError::Timeout) => WorkerSignal::Wake,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match sig_rx.recv() {
+                Ok(s) => s,
+                Err(_) => break,
+            }
         };
-        if let Some(resp) = handle_rpc_request(&mut state, &line) {
-            if writeln!(stdout, "{resp}").is_err() || stdout.flush().is_err() {
-                break;
+
+        match signal {
+            WorkerSignal::RpcLine(line) => {
+                if let Some(resp) = handle_rpc_request(&mut state, &line) {
+                    if writeln!(stdout, "{resp}").is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+            WorkerSignal::StdinClosed => break,
+            WorkerSignal::Wake => {
+                if !state.events_subscribed {
+                    continue;
+                }
+                state.watcher.drain_incoming();
+                let changed = state.watcher.poll_changed(Duration::from_millis(120));
+                if !changed.is_empty() {
+                    let dirs: Vec<String> = changed
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    let ev = json!({ "event": "dirs_changed", "dirs": dirs });
+                    if writeln!(stdout, "{ev}").is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+                let (last_msg, running, payload) = build_tasks_poll_payload(&mut state);
+                if last_msg.is_some() || running > 0 {
+                    let ev = json!({ "event": "tasks_updated", "data": payload });
+                    if writeln!(stdout, "{ev}").is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
             }
         }
     }
