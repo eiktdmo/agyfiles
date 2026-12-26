@@ -53,7 +53,7 @@ def resolve_agyfiles_binary() -> Optional[Path]:
             return candidate
 
     which_bin = shutil.which("agyfiles")
-    if which_bin:
+    if which_bin and _is_native_binary(Path(which_bin)):
         return Path(which_bin)
 
     return None
@@ -207,9 +207,20 @@ class RustBridge(QObject):
         payload = json.dumps({"id": req_id, "method": method, "params": params or {}})
         _NON_IDEMPOTENT = {
             "clean.trash",
+            "fs.delete",
+            "fs.restore_trashed",
             "rename.execute",
             "tasks.start_copy",
             "tasks.start_move",
+            "tasks.start_compress",
+            "tasks.start_extract",
+            "archive.extract_here",
+            "undo.undo",
+            "undo.redo",
+            "remote.mount",
+            "remote.unmount",
+            "remote.connect_vpn",
+            "remote.disconnect_vpn",
             "remote.rsync",
         }
         ev = threading.Event()

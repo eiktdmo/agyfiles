@@ -69,7 +69,7 @@ case "\${1:-}" in
     shift
     exec "$BIN_SRC" "\$@"
     ;;
-  --worker|--print-last-dir|--last-dir-path*)
+  --worker)
     exec "$BIN_SRC" "\$@"
     ;;
 esac

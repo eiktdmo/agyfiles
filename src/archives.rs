@@ -37,7 +37,7 @@ pub fn extract_here(path: &Path) -> Result<(), String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.to_string_lossy().to_lowercase();
     let out = if name.ends_with(".zip") {
-        Command::new("unzip").arg("-o").arg(path).arg("-d").arg(parent).output()
+        Command::new("unzip").arg("-n").arg(path).arg("-d").arg(parent).output()
     } else if name.ends_with(".7z") {
         Command::new("7z").arg("x").arg("-y").arg(format!("-o{}", parent.display())).arg(path).output()
     } else {

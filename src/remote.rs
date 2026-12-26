@@ -783,12 +783,24 @@ pub fn load_shared_remotes_from(path: &Path) -> (Vec<RemoteProfile>, Vec<CustomV
             if name.is_empty() {
                 continue;
             }
+            let protocol = item
+                .get("protocol")
+                .or_else(|| item.get("kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("gp")
+                .to_string();
+            let connect_cmd = item
+                .get("connect_cmd")
+                .or_else(|| item.get("command"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             vpns.push(CustomVpn {
                 name,
                 server: item.get("server").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                protocol: item.get("protocol").and_then(|v| v.as_str()).unwrap_or("gp").to_string(),
+                protocol,
                 username: item.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                connect_cmd: item.get("connect_cmd").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                connect_cmd,
                 process_match: item.get("process_match").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             });
         }
@@ -879,8 +891,10 @@ pub fn save_shared_remotes_to(path: &Path, profiles: &[RemoteProfile], vpns: &[C
         obj.insert("name".into(), json!(v.name));
         obj.insert("server".into(), json!(v.server));
         obj.insert("protocol".into(), json!(v.protocol));
+        obj.insert("kind".into(), json!(v.protocol));
         obj.insert("username".into(), json!(v.username));
         obj.insert("connect_cmd".into(), json!(v.connect_cmd));
+        obj.insert("command".into(), json!(v.connect_cmd));
         obj.insert("process_match".into(), json!(v.process_match));
         out_vpns.push(Value::Object(obj));
     }
@@ -888,14 +902,14 @@ pub fn save_shared_remotes_to(path: &Path, profiles: &[RemoteProfile], vpns: &[C
         out_vpns.push(Value::Object(obj));
     }
 
-    let payload = json!({
-        "version": 1,
-        "remotes": out_remotes,
-        "vpns": out_vpns,
-    });
+    let mut payload_map = existing.as_object().cloned().unwrap_or_default();
+    payload_map.insert("version".into(), json!(1));
+    payload_map.insert("remotes".into(), Value::Array(out_remotes));
+    payload_map.insert("vpns".into(), Value::Array(out_vpns));
+    let payload = Value::Object(payload_map);
 
     if let Ok(text) = serde_json::to_string_pretty(&payload) {
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_file_name(format!("remotes.json.{}.tmp", std::process::id()));
         if fs::write(&tmp, text.as_bytes()).is_ok() {
             #[cfg(unix)]
             {

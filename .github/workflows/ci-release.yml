@@ -2,7 +2,9 @@ name: CI & Cross-OS Release
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 concurrency:

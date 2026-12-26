@@ -36,7 +36,7 @@ mod watcher;
 use app::AgyFilesApp;
 #[cfg(feature = "egui-ui")]
 use eframe::egui;
-#[cfg(feature = "egui-ui")]
+#[cfg(any(feature = "egui-ui", test))]
 use std::path::PathBuf;
 
 #[cfg(feature = "egui-ui")]

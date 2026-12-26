@@ -670,12 +670,18 @@ def unmount_device(device: DeviceEntry) -> tuple[bool, str]:
         return False, "diskutil not found."
 
     if device.backend == "usb":
-        if shutil.which("udisksctl"):
-            res = subprocess.run(
-                ["udisksctl", "unmount", "-p", mp], capture_output=True, text=True, timeout=8
+        if shutil.which("udisksctl") and shutil.which("findmnt"):
+            fm = subprocess.run(
+                ["findmnt", "-n", "-o", "SOURCE", "--target", mp],
+                capture_output=True, text=True, timeout=4,
             )
-            if res.returncode == 0:
-                return True, f"Unmounted {device.name}."
+            dev_node = fm.stdout.strip()
+            if fm.returncode == 0 and dev_node.startswith("/dev/"):
+                res = subprocess.run(
+                    ["udisksctl", "unmount", "-b", dev_node], capture_output=True, text=True, timeout=8
+                )
+                if res.returncode == 0:
+                    return True, f"Unmounted {device.name}."
         if shutil.which("gio"):
             res = subprocess.run(["gio", "mount", "-u", mp], capture_output=True, text=True, timeout=8)
             if res.returncode == 0:
